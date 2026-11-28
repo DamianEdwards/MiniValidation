@@ -7,6 +7,10 @@ on:
         required: false
         type: boolean
         default: false
+      useMultiThreaded:
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -23,6 +27,7 @@ jobs:
           8.0.x
           9.0.x
           10.0.x
+          11.0.x
         global-json-file: "./global.json"
     
     - name: Restore dependencies
@@ -36,26 +41,50 @@ jobs:
         echo "$buildNumber"
 
     - name: Build
-      run: dotnet build --configuration Release --no-restore -p:BuildNumber=$BUILD_NUMBER -p:SourceRevisionId=$GITHUB_SHA -p:ContinuousIntegrationBuild=true
+      env:
+        USE_MULTI_THREADED: ${{ inputs.useMultiThreaded }}
+      run: |
+        mt_args=()
+        if [[ "$USE_MULTI_THREADED" == "true" ]]; then mt_args=(-mt); fi
+        dotnet build "${mt_args[@]}" --configuration Release --no-restore -p:BuildNumber=$BUILD_NUMBER -p:SourceRevisionId=$GITHUB_SHA -p:ContinuousIntegrationBuild=true
 
     - name: Test
-      run: dotnet test --configuration Release --no-restore --no-build
+      env:
+        USE_MULTI_THREADED: ${{ inputs.useMultiThreaded }}
+      run: |
+        mt_args=()
+        if [[ "$USE_MULTI_THREADED" == "true" ]]; then mt_args=(-mt); fi
+        dotnet test "${mt_args[@]}" --configuration Release --no-restore --no-build
 
     - name: Publish samples
+      env:
+        USE_MULTI_THREADED: ${{ inputs.useMultiThreaded }}
       run: |
+        mt_args=()
+        if [[ "$USE_MULTI_THREADED" == "true" ]]; then mt_args=(-mt); fi
         for projectPath in ./samples/**/*.csproj ; do
           projectFileName=${projectPath##*/}
           projectName=${projectFileName%.*}
-          dotnet publish "$projectPath" --output "./artifacts/$projectName" --configuration Release --no-build --verbosity normal
+          dotnet publish "${mt_args[@]}" "$projectPath" --output "./artifacts/$projectName" --configuration Release --no-build --verbosity normal
         done;
         ./artifacts/Samples.Console/Samples.Console "MiniValidation"
       
     - name: Pack (ci)
-      run: dotnet pack --configuration Release --output ./artifacts/ci --verbosity normal -p:BuildNumber=$BUILD_NUMBER -p:SourceRevisionId=$GITHUB_SHA -p:ContinuousIntegrationBuild=true
+      env:
+        USE_MULTI_THREADED: ${{ inputs.useMultiThreaded }}
+      run: |
+        mt_args=()
+        if [[ "$USE_MULTI_THREADED" == "true" ]]; then mt_args=(-mt); fi
+        dotnet pack "${mt_args[@]}" --configuration Release --output ./artifacts/ci --verbosity normal -p:BuildNumber=$BUILD_NUMBER -p:SourceRevisionId=$GITHUB_SHA -p:ContinuousIntegrationBuild=true
 
     - name: Pack (ship candidate)
       if: ${{ inputs.packShipCandidate }}
-      run: dotnet pack --configuration Release --output ./artifacts/ship --verbosity normal -p:BuildNumber=$BUILD_NUMBER -p:SourceRevisionId=$GITHUB_SHA -p:ContinuousIntegrationBuild=true -p:IsShipCandidate=true
+      env:
+        USE_MULTI_THREADED: ${{ inputs.useMultiThreaded }}
+      run: |
+        mt_args=()
+        if [[ "$USE_MULTI_THREADED" == "true" ]]; then mt_args=(-mt); fi
+        dotnet pack "${mt_args[@]}" --configuration Release --output ./artifacts/ship --verbosity normal -p:BuildNumber=$BUILD_NUMBER -p:SourceRevisionId=$GITHUB_SHA -p:ContinuousIntegrationBuild=true -p:IsShipCandidate=true
 
     - name: Upload artifacts (packages)
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

@@ -9,8 +9,22 @@ on:
       - "**/*.gitattributes"
 
   workflow_dispatch:
+    inputs:
+      packShipCandidate:
+        description: "Run the ship-candidate pack step"
+        required: false
+        type: boolean
+        default: false
+      useMultiThreaded:
+        description: "Use MSBuild -mt for build, test, publish, and pack"
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   build:
     name: Build & Test PR
     uses: ./.github/workflows/_build.yml
+    with:
+      packShipCandidate: ${{ inputs.packShipCandidate || false }}
+      useMultiThreaded: ${{ inputs.useMultiThreaded || false }}
