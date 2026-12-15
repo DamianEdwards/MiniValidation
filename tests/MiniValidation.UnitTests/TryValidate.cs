@@ -4,6 +4,82 @@ namespace MiniValidation.UnitTests;
 
 public class TryValidate
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Invalid_When_Type_Attribute_Is_The_Only_Validator(bool recurse)
+    {
+        Assert.True(MiniValidator.RequiresValidation(typeof(TypeAttributeOnlyModel), recurse));
+        Assert.False(MiniValidator.TryValidate(new TypeAttributeOnlyModel(), recurse, out var errors));
+        var error = Assert.Single(errors);
+        Assert.Equal("", error.Key);
+        Assert.Equal("Invalid object.", Assert.Single(error.Value));
+    }
+
+    [Theory]
+    [InlineData(null, false, "Name", false)]
+    [InlineData("name", false, "Name", false)]
+    [InlineData("name", true, "", true)]
+    public void Type_Validation_Short_Circuits_Only_Following_Local_Validators(
+        string? name, bool typeAttributeSucceeds, string errorKey, bool callbackRuns)
+    {
+        var model = new StagedValidationModel { Name = name, TypeAttributeSucceeds = typeAttributeSucceeds };
+
+        Assert.False(MiniValidator.TryValidate(model, out var errors));
+        var error = Assert.Single(errors);
+        Assert.Equal(errorKey, error.Key);
+        Assert.Equal(name is null ? "Missing name." : typeAttributeSucceeds ? "Callback error." : "Type error.", Assert.Single(error.Value));
+        Assert.Equal(name is not null, model.TypeAttributeRan);
+        Assert.Equal(callbackRuns, model.CallbackRan);
+    }
+
+    [Fact]
+    public void Invalid_Descendant_Does_Not_Skip_Parent_Validation_Callback()
+    {
+        var model = new StagedValidationModel { Name = "name", TypeAttributeSucceeds = true, Child = new() };
+
+        Assert.False(MiniValidator.TryValidate(model, out var errors));
+        Assert.True(model.TypeAttributeRan);
+        Assert.True(model.CallbackRan);
+        Assert.Equal(2, errors.Count);
+        Assert.Equal("Callback error.", Assert.Single(errors[""]));
+        Assert.Equal("Invalid object.", Assert.Single(errors[nameof(StagedValidationModel.Child)]));
+    }
+
+    [StagedValidation]
+    private sealed class StagedValidationModel : IValidatableObject
+    {
+        [Required(ErrorMessage = "Missing name."), Display(Name = "Member display")]
+        public string? Name { get; init; }
+
+        public TypeAttributeOnlyModel? Child { get; init; }
+        public bool TypeAttributeSucceeds { get; init; }
+        public bool TypeAttributeRan { get; set; }
+        public bool CallbackRan { get; private set; }
+
+        public IEnumerable<ValidationResult> Validate(ValidationContext validationContext)
+        {
+            CallbackRan = true;
+            yield return new ValidationResult("Callback error.");
+        }
+    }
+
+    [AttributeUsage(AttributeTargets.Class)]
+    private sealed class StagedValidationAttribute : ValidationAttribute
+    {
+        protected override ValidationResult? IsValid(object? value, ValidationContext validationContext)
+        {
+            var model = Assert.IsType<StagedValidationModel>(value);
+            Assert.Same(model, validationContext.ObjectInstance);
+            Assert.Null(validationContext.MemberName);
+            Assert.Equal(nameof(StagedValidationModel), validationContext.DisplayName);
+            model.TypeAttributeRan = true;
+            return model.TypeAttributeSucceeds
+                ? ValidationResult.Success
+                : new ValidationResult("Type error.", new[] { nameof(StagedValidationModel.Name) });
+        }
+    }
+
 #nullable disable
     [Fact]
     public void Throws_ANE_For_Null_Target()

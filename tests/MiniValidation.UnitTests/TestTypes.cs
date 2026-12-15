@@ -3,6 +3,15 @@ using Microsoft.Extensions.DependencyInjection;
 
 namespace MiniValidation.UnitTests;
 
+[AlwaysInvalidType]
+sealed class TypeAttributeOnlyModel { }
+
+[AttributeUsage(AttributeTargets.Class)]
+sealed class AlwaysInvalidTypeAttribute : ValidationAttribute
+{
+    protected override ValidationResult IsValid(object? value, ValidationContext validationContext) => new("Invalid object.");
+}
+
 class TestType
 {
     [Required]
