@@ -12,64 +12,55 @@ namespace MiniValidation;
 internal class TypeDetailsCache
 {
     private static readonly MemberDetails[] _emptyMemberDetails = Array.Empty<MemberDetails>();
-    private readonly ConcurrentDictionary<Type, (MemberDetails[] Members, bool RequiresAsync)> _cache = new();
+    private static readonly TypeDetails _emptyDetails = new(_emptyMemberDetails, Array.Empty<ValidationAttribute>(), false, false);
+    private readonly ConcurrentDictionary<Type, TypeDetails> _cache = new();
 
     public TypeDetailsCache()
     {
-        TypeDescriptor.Refreshed += args =>
-        {
-            if (args.TypeChanged is { } type)
-            {
-                _cache.TryRemove(type, out _);
-            }
-            else
-            {
-                _cache.Clear();
-            }
-        };
+        // A refresh can change whether cached parent types need to visit their children.
+        TypeDescriptor.Refreshed += _ => _cache.Clear();
     }
 
-    public (MemberDetails[] Members, bool RequiresAsync) Get(Type? type)
+    public TypeDetails Get(Type type)
     {
-        if (type is null)
-        {
-            return (_emptyMemberDetails, false);
-        }
-
-        (MemberDetails[] Members, bool RequiresAsync) details;
+        TypeDetails details;
         while (!_cache.TryGetValue(type, out details))
         {
-            Visit(type);
+            Visit(type, new Dictionary<Type, (bool HasAttributes, bool HasAsyncAttributes)>());
         }
 
         return details;
     }
 
-    private void Visit(Type type)
-    {
-        Visit(type, new HashSet<Type>());
-    }
-
     // Returns whether validating an object of the specified type (or its descendants) requires async validation.
-    private bool Visit(Type type, HashSet<Type> visited)
+    private bool Visit(Type type, Dictionary<Type, (bool HasAttributes, bool HasAsyncAttributes)> visited)
     {
         if (_cache.TryGetValue(type, out var cached))
         {
             return cached.RequiresAsync;
         }
 
-        if (!visited.Add(type))
+        if (visited.TryGetValue(type, out var visiting))
         {
+            return visiting.HasAsyncAttributes;
+        }
+
+        if (IsNonValidatableType(type))
+        {
+            _cache[type] = _emptyDetails;
             return false;
         }
 
-        if (DoNotRecurseIntoMembersOf(type) || IsNonValidatableType(type))
+        var typeAttributes = TypeDescriptor.GetAttributes(type).OfType<ValidationAttribute>().ToArray();
+        var hasAsyncTypeAttributes = HasAsyncValidationAttributes(typeAttributes);
+        if (DoNotRecurseIntoMembersOf(type))
         {
-            _cache[type] = (_emptyMemberDetails, false);
-            return false;
+            _cache[type] = typeAttributes.Length == 0 ? _emptyDetails : new(_emptyMemberDetails, typeAttributes, hasAsyncTypeAttributes, hasAsyncTypeAttributes);
+            return hasAsyncTypeAttributes;
         }
 
-        var requiresAsync = typeof(IAsyncValidatableObject).IsAssignableFrom(type);
+        visited.Add(type, (typeAttributes.Length > 0, hasAsyncTypeAttributes));
+        var requiresAsync = hasAsyncTypeAttributes || typeof(IAsyncValidatableObject).IsAssignableFrom(type);
 
         // Find a constructor that matches the Deconstruct method (this will be the primary constuctor for record types)
         ParameterInfo[]? primaryCtorParams = null;
@@ -127,7 +118,7 @@ internal class TypeDetailsCache
             for (var i = membersToValidate.Count - 1; i >= 0; i--)
             {
                 var member = membersToValidate[i];
-                var keepMember = member.Type != type || (hasValidatableMembers || HasCachedMembers(member.EnumerableType));
+                var keepMember = member.Type != type || (typeAttributes.Length > 0 || hasValidatableMembers || HasCachedValidation(member.EnumerableType));
                 if (!keepMember)
                 {
                     membersToValidate.RemoveAt(i);
@@ -135,8 +126,14 @@ internal class TypeDetailsCache
             }
         }
 
-        _cache[type] = (membersToValidate?.ToArray() ?? _emptyMemberDetails, requiresAsync);
+        _cache[type] = new(membersToValidate?.ToArray() ?? _emptyMemberDetails, typeAttributes, hasAsyncTypeAttributes, requiresAsync);
         return requiresAsync;
+
+        bool HasCachedValidation(Type? candidateType) =>
+            candidateType is not null
+            && (_cache.TryGetValue(candidateType, out var details)
+                ? details.Members.Length > 0 || details.HasValidationAttributes
+                : visited.TryGetValue(candidateType, out var candidate) && candidate.HasAttributes);
 
         void VisitMember(
             MemberInfo member,
@@ -176,13 +173,16 @@ internal class TypeDetailsCache
             }
 
             requiresAsync |= Visit(memberType, visited);
-            var memberTypeHasMembers = HasCachedMembers(memberType);
+            var memberTypeHasValidation = HasCachedValidation(memberType);
             var memberTypeSupportsPolymorphism = !memberTypeIsNonValidatable && !memberType.IsSealed;
-            // Arrays are sealed and otherwise skipped when their elements only validate themselves.
+            // Keep otherwise-pruned sealed containers when a runtime element type can add validation.
             var validateEnumerableDirectly = enumerableType is not null
-                && (HasCachedMembers(enumerableType) || (memberType.IsArray && IsValidatableObject(enumerableType)));
+                && (HasCachedValidation(enumerableType)
+                    || (memberType.IsArray && IsValidatableObject(enumerableType))
+                    || (memberType.IsSealed && !memberTypeHasValidation && !IsValidatableObject(memberType)
+                        && !enumerableType.IsSealed && !IsNonValidatableType(enumerableType)));
             var recurse = !memberTypeIsNonValidatable
-                && (validateEnumerableDirectly || memberTypeHasMembers
+                && (validateEnumerableDirectly || memberTypeHasValidation
                 || IsValidatableObject(memberType)
                 || memberTypeSupportsPolymorphism);
 
@@ -203,9 +203,6 @@ internal class TypeDetailsCache
             }
         }
     }
-
-    private bool HasCachedMembers(Type? type) =>
-        type is not null && _cache.TryGetValue(type, out var details) && details.Members.Length > 0;
 
     private static bool IsValidatableObject(Type type) =>
         typeof(IValidatableObject).IsAssignableFrom(type) || typeof(IAsyncValidatableObject).IsAssignableFrom(type);
@@ -284,10 +281,13 @@ internal class TypeDetailsCache
 
         if (TryGetAttributesViaTypeDescriptor(property, out var typeDescriptorAttributes))
         {
+            var propertyTypeAttributes = TypeDescriptor.GetAttributes(property.PropertyType).OfType<ValidationAttribute>();
             customAttributes = customAttributes
                 .Concat(typeDescriptorAttributes
                     .Cast<Attribute>()
-                    .Where(attr => !IsDuplicateTypeDescriptorAttribute(attr, propertyAttributes)));
+                    // Property descriptors include attributes copied from the property type.
+                    .Where(attr => (attr is not ValidationAttribute || !propertyTypeAttributes.Any(typeAttr => ReferenceEquals(typeAttr, attr)))
+                        && !IsDuplicateTypeDescriptorAttribute(attr, propertyAttributes)));
         }
 
         return GetValidationMetadata(property, property.PropertyType, customAttributes);
@@ -495,6 +495,11 @@ internal class TypeDetailsCache
 
         return null;
     }
+}
+
+internal readonly record struct TypeDetails(MemberDetails[] Members, ValidationAttribute[] ValidationAttributes, bool HasAsyncValidationAttributes, bool RequiresAsync)
+{
+    public bool HasValidationAttributes => ValidationAttributes.Length > 0;
 }
 
 internal record MemberDetails(string Name, DisplayAttribute? DisplayAttribute, Type Type, Func<object, object?> MemberGetter, ValidationAttribute[] ValidationAttributes, bool Recurse, bool SkipRecursion, Type? EnumerableType)
