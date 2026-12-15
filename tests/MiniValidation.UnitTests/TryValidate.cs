@@ -585,7 +585,7 @@ public class TryValidate
     [Fact]
     public void Unrelated_RequiredMemberAttribute_Does_Not_Add_Required_Validation()
     {
-        var thingToValidate = new TestTypeWithCustomRequiredMemberAttr { Name = null };
+        var thingToValidate = new TestTypeWithCustomRequiredMemberAttr { Name = null! };
 
         var result = MiniValidator.TryValidate(thingToValidate, out var errors);
 
@@ -614,16 +614,25 @@ public class TryValidate
         Assert.Empty(errors);
     }
 
-    [Fact]
-    public void IsReferenceTypeNullableFallback_Matches_Modern_Behavior()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Required_SelfReferencing_Member_Is_Validated(bool recurse)
     {
-        var propAllowNull = typeof(TestTypeWithAllowNullRequiredMember).GetProperty(nameof(TestTypeWithAllowNullRequiredMember.Value))!;
-        var propMaybeNull = typeof(TestTypeWithMaybeNullRequiredMember).GetProperty(nameof(TestTypeWithMaybeNullRequiredMember.Value))!;
-        var propNonNullable = typeof(TestTypeWithNonNullableRequiredMember).GetProperty(nameof(TestTypeWithNonNullableRequiredMember.Name))!;
+        var node = new TestNode { Next = null! };
 
-        Assert.True(TypeDetailsCache.IsReferenceTypeNullableFallback(propAllowNull));
-        Assert.True(TypeDetailsCache.IsReferenceTypeNullableFallback(propMaybeNull));
-        Assert.False(TypeDetailsCache.IsReferenceTypeNullableFallback(propNonNullable));
+        Assert.True(MiniValidator.RequiresValidation(typeof(TestNode), recurse));
+        Assert.False(MiniValidator.TryValidate(node, recurse, out var errors));
+        Assert.Equal(nameof(TestNode.Next), Assert.Single(errors).Key);
+    }
+
+    [Fact]
+    public void Explicit_RequiredAttribute_Takes_Precedence_Over_Required_Modifier()
+    {
+        var model = new TestTypeWithExplicitRequiredAttribute { Name = "" };
+
+        Assert.True(MiniValidator.TryValidate(model, out var errors));
+        Assert.Empty(errors);
     }
 
     class TestTypeWithNonNullableRequiredMember
@@ -656,10 +665,21 @@ public class TryValidate
 
     class TestTypeWithCustomRequiredMemberAttr
     {
-        [CustomRequiredMember]
-        public string? Name { get; set; }
+        [RequiredMember]
+        public string Name { get; set; } = "";
     }
 
     [AttributeUsage(AttributeTargets.Property)]
-    class CustomRequiredMemberAttribute : Attribute { }
+    class RequiredMemberAttribute : Attribute { }
+
+    sealed class TestNode
+    {
+        public required TestNode Next { get; init; }
+    }
+
+    class TestTypeWithExplicitRequiredAttribute
+    {
+        [Required(AllowEmptyStrings = true)]
+        public required string Name { get; init; }
+    }
 }
