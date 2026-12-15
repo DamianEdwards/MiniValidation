@@ -273,6 +273,25 @@ public class Recursion
     }
 
     [Fact]
+    public void Class_Level_Errors_In_Array_Field_Are_Keyed_By_Item()
+    {
+        var thingToValidate = new TestTypeWithValidatableArrayField
+        {
+            Items = new TestClassLevelValidatableOnlyType[] { new(), new() { TwentyOrMore = 12 } }
+        };
+
+        var result = MiniValidator.TryValidate(thingToValidate, out var errors);
+
+        Assert.False(result);
+        Assert.Equal($"{nameof(TestTypeWithValidatableArrayField.Items)}[1]", Assert.Single(errors).Key);
+    }
+
+    private class TestTypeWithValidatableArrayField
+    {
+        public TestClassLevelValidatableOnlyType[] Items = Array.Empty<TestClassLevelValidatableOnlyType>();
+    }
+
+    [Fact]
     public void Class_Level_Errors_In_Root_Enumerable_Are_Keyed_By_Item()
     {
         var thingToValidate = new List<TestClassLevelValidatableOnlyType>
