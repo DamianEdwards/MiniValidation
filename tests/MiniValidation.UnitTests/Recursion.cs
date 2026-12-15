@@ -101,6 +101,35 @@ public class Recursion
         Assert.Empty(errors);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Required_Skipped_Field_Is_Validated_Without_Validating_Its_Child(bool hasChild)
+    {
+        var thingToValidate = new TestTypeWithRequiredSkippedField
+        {
+            Child = hasChild ? new TestValidatableOnlyType { TwentyOrMore = 12 } : null
+        };
+
+        var result = MiniValidator.TryValidate(thingToValidate, out var errors);
+
+        Assert.Equal(hasChild, result);
+        if (hasChild)
+        {
+            Assert.Empty(errors);
+        }
+        else
+        {
+            Assert.Equal(nameof(TestTypeWithRequiredSkippedField.Child), Assert.Single(errors).Key);
+        }
+    }
+
+    private class TestTypeWithRequiredSkippedField
+    {
+        [Required, SkipRecursion]
+        public TestValidatableOnlyType? Child;
+    }
+
     [Fact]
     public void Invalid_When_Enumerable_Item_Invalid_When_Recurse_Default()
     {

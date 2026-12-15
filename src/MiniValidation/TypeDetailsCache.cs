@@ -47,33 +47,29 @@ internal class TypeDetailsCache
 
     private void Visit(Type type)
     {
-        var visited = new HashSet<Type>();
-        bool requiresAsync = false;
-        Visit(type, visited, ref requiresAsync);
+        Visit(type, new HashSet<Type>());
     }
 
-    private void Visit(Type type, HashSet<Type> visited, ref bool requiresAsync)
+    // Returns whether validating an object of the specified type (or its descendants) requires async validation.
+    private bool Visit(Type type, HashSet<Type> visited)
     {
-        if (_cache.ContainsKey(type))
+        if (_cache.TryGetValue(type, out var cached))
         {
-            return;
+            return cached.RequiresAsync;
         }
 
         if (!visited.Add(type))
         {
-            return;
+            return false;
         }
 
         if (DoNotRecurseIntoMembersOf(type) || IsNonValidatableType(type))
         {
             _cache[type] = (_emptyMemberDetails, false);
-            return;
+            return false;
         }
 
-        if (typeof(IAsyncValidatableObject).IsAssignableFrom(type))
-        {
-            requiresAsync = true;
-        }
+        var requiresAsync = typeof(IAsyncValidatableObject).IsAssignableFrom(type);
 
         // Find a constructor that matches the Deconstruct method (this will be the primary constuctor for record types)
         ParameterInfo[]? primaryCtorParams = null;
@@ -95,34 +91,34 @@ internal class TypeDetailsCache
 
         foreach (var property in type.GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.FlattenHierarchy))
         {
-            if (property.GetIndexParameters().Length > 0)
+            if (property.GetMethod is null || property.GetIndexParameters().Length > 0)
             {
-                // Ignore indexer properties
                 continue;
             }
 
             var (validationAttributes, displayAttribute, skipRecursionAttribute) = TypeDetailsCache.GetPropertyAttributes(primaryCtorParams, property);
             VisitMember(
-                property.Name,
+                property,
                 property.PropertyType,
-                PropertyHelper.MakeNullSafeFastPropertyGetter(property),
                 validationAttributes,
                 displayAttribute,
-                skipRecursionAttribute,
-                ref requiresAsync);
+                skipRecursionAttribute is not null);
         }
 
         foreach (var field in type.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.FlattenHierarchy))
         {
+            if (field.FieldType.IsPointer || field.FieldType.IsFunctionPointer || field.FieldType.IsByRefLike || field.FieldType.IsByRef)
+            {
+                continue;
+            }
+
             var (validationAttributes, displayAttribute, skipRecursionAttribute) = TypeDetailsCache.GetFieldAttributes(field);
             VisitMember(
-                field.Name,
+                field,
                 field.FieldType,
-                PropertyHelper.MakeNullSafeFastFieldGetter(field),
                 validationAttributes,
                 displayAttribute,
-                skipRecursionAttribute,
-                ref requiresAsync);
+                skipRecursionAttribute is not null);
         }
 
         if (hasMembersOfOwnType && membersToValidate != null)
@@ -143,37 +139,46 @@ internal class TypeDetailsCache
         }
 
         _cache[type] = (membersToValidate?.ToArray() ?? _emptyMemberDetails, requiresAsync);
+        return requiresAsync;
 
         void VisitMember(
-            string memberName,
+            MemberInfo member,
             Type memberType,
-            Func<object, object?> memberGetter,
             ValidationAttribute[]? validationAttributes,
             DisplayAttribute? displayAttribute,
-            SkipRecursionAttribute? skipRecursionAttribute,
-            ref bool requiresAsync)
+            bool skipRecursion)
         {
             validationAttributes ??= Array.Empty<ValidationAttribute>();
             var hasValidationOnMember = validationAttributes.Length > 0;
-            var hasSkipRecursionOnMember = skipRecursionAttribute is not null;
+            requiresAsync |= HasAsyncValidationAttributes(validationAttributes);
+
+            if (skipRecursion)
+            {
+                if (hasValidationOnMember)
+                {
+                    AddMember(recurse: false, enumerableType: null);
+                }
+
+                return;
+            }
+
             var memberTypeIsNonValidatable = IsNonValidatableType(memberType);
             var enumerableType = GetEnumerableType(memberType);
             if (enumerableType != null)
             {
-                Visit(enumerableType, visited, ref requiresAsync);
+                requiresAsync |= Visit(enumerableType, visited);
             }
 
             // Defer fully checking members that are of the same type we're currently building the cache for.
-            // We'll remove them at the end if any other validatable members are present.
-            if (type == memberType && !hasSkipRecursionOnMember)
+            // Keep them if the type has any validation to perform.
+            if (type == memberType)
             {
-                membersToValidate ??= new List<MemberDetails>();
-                membersToValidate.Add(new(memberName, displayAttribute, memberType, memberGetter, validationAttributes, true, enumerableType));
+                AddMember(recurse: true, enumerableType);
                 hasMembersOfOwnType = true;
                 return;
             }
 
-            Visit(memberType, visited, ref requiresAsync);
+            requiresAsync |= Visit(memberType, visited);
             var memberTypeHasMembers = _cache.TryGetValue(memberType, out var typeCache) && typeCache.Members.Length > 0;
             var memberTypeIsValidatableObject = typeof(IValidatableObject).IsAssignableFrom(memberType)
                                                 || typeof(IAsyncValidatableObject).IsAssignableFrom(memberType);
@@ -184,16 +189,38 @@ internal class TypeDetailsCache
             var recurse = !memberTypeIsNonValidatable
                 && (enumerableTypeHasMembers || memberTypeHasMembers
                 || memberTypeIsValidatableObject
-                || memberTypeSupportsPolymorphism)
-                && !hasSkipRecursionOnMember;
+                || memberTypeSupportsPolymorphism);
 
             if (recurse || hasValidationOnMember)
             {
-                membersToValidate ??= new List<MemberDetails>();
-                membersToValidate.Add(new(memberName, displayAttribute, memberType, memberGetter, validationAttributes, recurse, enumerableTypeHasMembers ? enumerableType : null));
                 hasValidatableMembers = true;
+                AddMember(recurse, enumerableTypeHasMembers ? enumerableType : null);
+            }
+
+            void AddMember(bool recurse, Type? enumerableType)
+            {
+                var getter = member is PropertyInfo property
+                    ? PropertyHelper.MakeNullSafeFastPropertyGetter(property)
+                    : PropertyHelper.MakeNullSafeFastFieldGetter((FieldInfo)member);
+                membersToValidate ??= new List<MemberDetails>();
+                membersToValidate.Add(new(member.Name, displayAttribute, memberType, getter, validationAttributes, recurse, skipRecursion, enumerableType));
+                hasValidatableMembers |= hasValidationOnMember;
             }
         }
+    }
+
+    internal static bool HasAsyncValidationAttributes(ValidationAttribute[] validationAttributes)
+    {
+#if NET11_0_OR_GREATER
+        foreach (var attribute in validationAttributes)
+        {
+            if (attribute is AsyncValidationAttribute)
+            {
+                return true;
+            }
+        }
+#endif
+        return false;
     }
 
     private static bool DoNotRecurseIntoMembersOf(Type type) =>
@@ -206,10 +233,8 @@ internal class TypeDetailsCache
         || type == typeof(decimal)
         || type == typeof(DateTime)
         || type == typeof(DateTimeOffset)
-#if NET6_0_OR_GREATER
         || type == typeof(DateOnly)
         || type == typeof(TimeOnly)
-#endif
         ;
 
     internal static bool IsNonValidatableType(Type type) =>
@@ -346,7 +371,9 @@ internal class TypeDetailsCache
 
         if (attributeType.Assembly != typeof(ValidationAttribute).Assembly)
         {
-            for (var currentType = attributeType; currentType is not null && currentType != typeof(object); currentType = currentType.BaseType)
+            // Only compare fields declared by custom attribute types. State on framework base types (e.g. ValidationAttribute) is exposed
+            // via the public properties compared above, and their private fields can differ per instance (e.g. error message accessors).
+            for (var currentType = attributeType; currentType is not null && currentType.Assembly != typeof(ValidationAttribute).Assembly; currentType = currentType.BaseType)
             {
                 foreach (var field in currentType.GetFields(BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
                 {
@@ -444,11 +471,13 @@ internal class TypeDetailsCache
     }
 }
 
-internal record MemberDetails(string Name, DisplayAttribute? DisplayAttribute, Type Type, Func<object, object?> MemberGetter, ValidationAttribute[] ValidationAttributes, bool Recurse, Type? EnumerableType)
+internal record MemberDetails(string Name, DisplayAttribute? DisplayAttribute, Type Type, Func<object, object?> MemberGetter, ValidationAttribute[] ValidationAttributes, bool Recurse, bool SkipRecursion, Type? EnumerableType)
 {
     public object? GetValue(object target) => MemberGetter(target);
 
     public bool IsEnumerable => EnumerableType != null;
 
     public bool HasValidationAttributes => ValidationAttributes.Length > 0;
+
+    public bool HasAsyncValidationAttributes { get; } = TypeDetailsCache.HasAsyncValidationAttributes(ValidationAttributes);
 }

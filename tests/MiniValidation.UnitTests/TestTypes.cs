@@ -1,4 +1,5 @@
-﻿using Microsoft.Extensions.DependencyInjection;
+﻿using System.Runtime.CompilerServices;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace MiniValidation.UnitTests;
 
@@ -107,38 +108,34 @@ class TestClassLevelAsyncValidatableOnlyType : IAsyncValidatableObject
 {
     public int TwentyOrMore { get; set; } = 20;
 
-    public async Task<IEnumerable<ValidationResult>> ValidateAsync(ValidationContext validationContext)
+    public async IAsyncEnumerable<ValidationResult> ValidateAsync(ValidationContext validationContext, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         await Task.Yield();
 
-        List<ValidationResult>? errors = null;
-
         if (TwentyOrMore < 20)
         {
-            errors ??= new List<ValidationResult>();
-            errors.Add(new ValidationResult($"The field {validationContext.DisplayName} must have a value greater than 20."));
+            yield return new ValidationResult($"The field {validationContext.DisplayName} must have a value greater than 20.");
         }
-
-        return errors ?? Enumerable.Empty<ValidationResult>();
     }
+
+    public IEnumerable<ValidationResult> Validate(ValidationContext validationContext) =>
+        throw new NotSupportedException("Synchronous validation should not be called when async validation is available.");
 }
 
 class TestClassLevelAsyncValidatableOnlyTypeWithServiceProvider : IAsyncValidatableObject
 {
-    public async Task<IEnumerable<ValidationResult>> ValidateAsync(ValidationContext validationContext)
+    public async IAsyncEnumerable<ValidationResult> ValidateAsync(ValidationContext validationContext, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         await Task.Yield();
 
-        List<ValidationResult>? errors = null;
-
         if (validationContext.GetService(typeof(TestService)) == null)
         {
-            errors ??= new List<ValidationResult>();
-            errors.Add(new ValidationResult($"This validationContext did not support ServiceProvider.", new[] { nameof(IServiceProvider) }));
+            yield return new ValidationResult($"This validationContext did not support ServiceProvider.", new[] { nameof(IServiceProvider) });
         }
-
-        return errors ?? Enumerable.Empty<ValidationResult>();
     }
+
+    public IEnumerable<ValidationResult> Validate(ValidationContext validationContext) =>
+        throw new NotSupportedException("Synchronous validation should not be called when async validation is available.");
 }
 
 class TestService
@@ -198,7 +195,7 @@ class TestAsyncValidatableChildType : TestChildType, IAsyncValidatableObject
 {
     public int TwentyOrMore { get; set; } = 20;
 
-    public async Task<IEnumerable<ValidationResult>> ValidateAsync(ValidationContext validationContext)
+    public async IAsyncEnumerable<ValidationResult> ValidateAsync(ValidationContext validationContext, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         var taskToAwait = validationContext.GetService<Task>();
         if (taskToAwait is not null)
@@ -206,16 +203,101 @@ class TestAsyncValidatableChildType : TestChildType, IAsyncValidatableObject
             await taskToAwait;
         }
 
-        List<ValidationResult>? result = null;
         if (TwentyOrMore < 20)
         {
-            result ??= new();
-            result.Add(new ($"The field {validationContext.DisplayName} must have a value greater than 20.", new[] { nameof(TwentyOrMore) }));
+            yield return new($"The field {validationContext.DisplayName} must have a value greater than 20.", new[] { nameof(TwentyOrMore) });
         }
+    }
 
-        return result ?? Enumerable.Empty<ValidationResult>();
+    public IEnumerable<ValidationResult> Validate(ValidationContext validationContext) =>
+        throw new NotSupportedException("Synchronous validation should not be called when async validation is available.");
+}
+
+class TestTypeWithCachedAsyncChild
+{
+    public TestAsyncValidatableChildType? Child { get; set; }
+}
+
+class TestTypeWithAsyncAndPlainChildren
+{
+    public TestAsyncValidatableChildType? Async { get; set; }
+
+    public TestPlainSiblingType? Plain { get; set; }
+}
+
+class TestPlainSiblingType
+{
+    [Required]
+    public string? Name { get; set; } = "Name";
+}
+
+class TestCustomMessageAttribute : ValidationAttribute
+{
+    public TestCustomMessageAttribute()
+        : base("The field {0} is invalid.")
+    {
+    }
+
+    public override bool IsValid(object? value) => value is not "invalid";
+}
+
+class TestTypeWithCustomMessageAttribute
+{
+    [TestCustomMessage]
+    public string? Value { get; set; }
+}
+
+class TestCancellationObservingType : IAsyncValidatableObject
+{
+    public CancellationToken ObservedToken { get; private set; }
+
+    public async IAsyncEnumerable<ValidationResult> ValidateAsync(ValidationContext validationContext, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        ObservedToken = cancellationToken;
+        await Task.Yield();
+        yield break;
+    }
+
+    public IEnumerable<ValidationResult> Validate(ValidationContext validationContext) =>
+        throw new NotSupportedException("Synchronous validation should not be called when async validation is available.");
+}
+
+#if NET11_0_OR_GREATER
+class TestAsyncAttribute : AsyncValidationAttribute
+{
+    public TestAsyncAttribute()
+        : base("The field {0} is not an allowed value.")
+    {
+    }
+
+    public static int InvocationCount;
+
+    protected override ValidationResult? IsValid(object? value, ValidationContext validationContext) =>
+        throw new NotSupportedException("Synchronous validation should not be called when async validation is available.");
+
+    protected override async Task<ValidationResult?> IsValidAsync(object? value, ValidationContext validationContext, CancellationToken cancellationToken)
+    {
+        Interlocked.Increment(ref InvocationCount);
+        await Task.Yield();
+
+        return value is "disallowed"
+            ? new ValidationResult(FormatErrorMessage(validationContext.DisplayName), new[] { validationContext.MemberName! })
+            : ValidationResult.Success;
     }
 }
+
+class TestTypeWithAsyncAttribute
+{
+    [Required, TestAsync, Display(Name = "Display name")]
+    public string? Name { get; set; } = "allowed";
+}
+
+class TestTypeWithAsyncAttributeChild : TestChildType
+{
+    [TestAsync]
+    public string? AsyncChecked { get; set; } = "allowed";
+}
+#endif
 
 class TestChildTypeDerivative : TestChildType
 {

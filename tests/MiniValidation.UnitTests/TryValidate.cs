@@ -63,6 +63,35 @@ public class TryValidate
     }
 
     [Fact]
+    public void RequiredValidator_Invalid_When_Only_Field_Is_Self_Referencing()
+    {
+        var thingToValidate = new TestTypeWithRequiredSelfField();
+
+        var result = MiniValidator.TryValidate(thingToValidate, out var errors);
+
+        Assert.False(result);
+        Assert.Equal(nameof(TestTypeWithRequiredSelfField.Next), Assert.Single(errors).Key);
+    }
+
+    [Fact]
+    public void TryValidate_Ignores_Write_Only_Property()
+    {
+        var result = MiniValidator.TryValidate(new TestTypeWithWriteOnlyProperty(), out var errors);
+
+        Assert.False(result);
+        Assert.Equal(nameof(TestTypeWithWriteOnlyProperty.Name), Assert.Single(errors).Key);
+    }
+
+    [Fact]
+    public void TryValidate_Ignores_Pointer_Field()
+    {
+        var result = MiniValidator.TryValidate(new TestTypeWithPointerField(), out var errors);
+
+        Assert.False(result);
+        Assert.Equal(nameof(TestTypeWithPointerField.Name), Assert.Single(errors).Key);
+    }
+
+    [Fact]
     public void Validator_DisplayAttribute_Name_Used_In_Error_Message_For_Field()
     {
         var thingToValidate = new TestTypeWithFields { RequiredFieldWithDisplay = null };
@@ -628,5 +657,27 @@ public class TryValidate
     {
         [Required]
         public new string? Name = null;
+    }
+
+    class TestTypeWithRequiredSelfField
+    {
+        [Required]
+        public TestTypeWithRequiredSelfField? Next = null;
+    }
+
+    class TestTypeWithWriteOnlyProperty
+    {
+        [Required]
+        public string? Name { get; set; }
+
+        public int Value { set { } }
+    }
+
+    unsafe class TestTypeWithPointerField
+    {
+        [Required]
+        public string? Name { get; set; }
+
+        public int* Pointer = null;
     }
 }
