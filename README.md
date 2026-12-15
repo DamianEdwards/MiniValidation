@@ -35,6 +35,8 @@ class Widget
 }
 ```
 
+MiniValidation also applies the default `[Required]` validation to non-nullable reference properties declared with C#'s `required` modifier. The modifier alone does not add validation to nullable properties or value types, and an explicit `[Required]` (including derived attributes) takes precedence.
+
 ### Use services from validators
 
 ```csharp
