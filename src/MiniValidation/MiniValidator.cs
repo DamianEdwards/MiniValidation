@@ -11,9 +11,13 @@ using System.Threading.Tasks;
 namespace MiniValidation;
 
 /// <summary>
-/// Contains methods for performing validation operations with <see cref="Validator"/> on objects whose public properties or fields
-/// are decorated with <see cref="ValidationAttribute"/>s.
+/// Contains methods for performing validation operations with <see cref="Validator"/> on objects whose types, public properties,
+/// or public fields are decorated with <see cref="ValidationAttribute"/>s.
 /// </summary>
+/// <remarks>
+/// On a type with validation attributes, direct member validation runs first, followed by type attributes and then the object's
+/// validation callback. A failed stage skips later stages on that object but does not prevent validation of its descendants.
+/// </remarks>
 public static class MiniValidator
 {
     private static readonly TypeDetailsCache _typeDetailsCache = new();
@@ -32,7 +36,7 @@ public static class MiniValidator
     /// Objects of types with nothing to validate will always return <c>true</c> when passed to <see cref="TryValidate{TTarget}(TTarget, bool, out IDictionary{string, string[]})"/>.
     /// </remarks>
     /// <param name="targetType">The <see cref="Type"/>.</param>
-    /// <param name="recurse"><c>true</c> to recursively check descendant types; if <c>false</c> only simple values directly on the target type are checked.</param>
+    /// <param name="recurse"><c>true</c> to recursively check descendant types; if <c>false</c> only the target type and its direct members are checked.</param>
     /// <returns><c>true</c> if <paramref name="targetType"/> has anything to validate, <c>false</c> if not.</returns>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="targetType"/> is <c>null</c>.</exception>
     public static bool RequiresValidation(Type targetType, bool recurse = true)
@@ -42,10 +46,15 @@ public static class MiniValidator
             throw new ArgumentNullException(nameof(targetType));
         }
 
-        return typeof(IValidatableObject).IsAssignableFrom(targetType)
+        if (typeof(IValidatableObject).IsAssignableFrom(targetType)
             || typeof(IAsyncValidatableObject).IsAssignableFrom(targetType)
-            || (recurse && typeof(IEnumerable).IsAssignableFrom(targetType))
-            || _typeDetailsCache.Get(targetType).Members.Any(m => m.HasValidationAttributes || recurse);
+            || (recurse && typeof(IEnumerable).IsAssignableFrom(targetType)))
+        {
+            return true;
+        }
+
+        var details = _typeDetailsCache.Get(targetType);
+        return details.HasValidationAttributes || details.Members.Any(m => m.HasValidationAttributes || recurse);
     }
 
     /// <summary>
@@ -178,7 +187,12 @@ public static class MiniValidator
             return true;
         }
 
-        if (_typeDetailsCache.Get(target.GetType()).RequiresAsync && !allowAsync)
+        var typeDetails = _typeDetailsCache.Get(target.GetType());
+        if (!allowAsync && (recurse
+            ? typeDetails.RequiresAsync
+            : typeDetails.HasAsyncValidationAttributes
+                || target is IAsyncValidatableObject
+                || typeDetails.Members.Any(m => m.HasAsyncValidationAttributes)))
         {
             throw new ArgumentException($"The target type {target.GetType().Name} requires async validation. Call the '{nameof(TryValidateAsync)}' method instead.", nameof(target));
         }
@@ -333,7 +347,8 @@ public static class MiniValidator
         CancellationToken cancellationToken,
         List<ValidationResult>? validationResults = null,
         string? prefix = null,
-        int currentDepth = 0)
+        int currentDepth = 0,
+        string? enumerablePrefix = null)
     {
         if (target is null)
         {
@@ -360,13 +375,13 @@ public static class MiniValidator
         // Add current target to tracking dictionary in null (validating) state
         validatedObjects.Add(target, null);
 
-        var (typeMembers, _) = _typeDetailsCache.Get(targetType);
+        var typeDetails = _typeDetailsCache.Get(targetType);
 
         var isValid = true;
         var membersToRecurse = recurse ? new Dictionary<MemberDetails, object>() : null;
         var validationContext = new ValidationContext(target, serviceProvider: serviceProvider, items: null);
 
-        foreach (var member in typeMembers)
+        foreach (var member in typeDetails.Members)
         {
             // Skip members that don't have validation attributes if we're not recursing
             if (!(member.HasValidationAttributes || recurse))
@@ -382,18 +397,8 @@ public static class MiniValidator
                 validationContext.MemberName = member.Name;
                 validationContext.DisplayName = GetDisplayName(member);
                 validationResults ??= new();
-                bool memberIsValid;
-#if NET11_0_OR_GREATER
-                if (member.HasAsyncValidationAttributes)
-                {
-                    ThrowIfAsyncNotAllowed(allowAsync);
-                    memberIsValid = await Validator.TryValidateValueAsync(memberValue, validationContext, validationResults, member.ValidationAttributes, cancellationToken).ConfigureAwait(false);
-                }
-                else
-#endif
-                {
-                    memberIsValid = Validator.TryValidateValue(memberValue!, validationContext, validationResults, member.ValidationAttributes);
-                }
+                var memberIsValid = await TryValidateAttributes(memberValue, validationContext, validationResults, member.ValidationAttributes,
+                    member.HasAsyncValidationAttributes, allowAsync, cancellationToken).ConfigureAwait(false);
 
                 if (!memberIsValid)
                 {
@@ -407,10 +412,34 @@ public static class MiniValidator
                 (member.Recurse
                  || typeof(IValidatableObject).IsAssignableFrom(memberValueType)
                  || typeof(IAsyncValidatableObject).IsAssignableFrom(memberValueType)
-                 || _typeDetailsCache.Get(memberValueType).Members.Any(m => m.Recurse)))
+                 || HasRecursiveValidation(memberValueType)))
             {
                 membersToRecurse!.Add(member, memberValue);
             }
+        }
+
+        // Short-circuit only the local validation stages on types with type attributes, not the recursive traversal.
+        var runObjectCallback = true;
+        if (typeDetails.HasValidationAttributes)
+        {
+            if (isValid)
+            {
+                if (validationContext.MemberName is not null)
+                {
+                    validationContext = new ValidationContext(target, serviceProvider: serviceProvider, items: null);
+                }
+
+                validationResults ??= new();
+                isValid = await TryValidateAttributes(target, validationContext, validationResults, typeDetails.ValidationAttributes,
+                    typeDetails.HasAsyncValidationAttributes, allowAsync, cancellationToken).ConfigureAwait(false);
+                if (!isValid)
+                {
+                    ProcessValidationResults(validationResults, workingErrors, prefix);
+                    validationResults.Clear();
+                }
+            }
+
+            runObjectCallback = isValid;
         }
 
         if (recurse && currentDepth <= MaxDepth)
@@ -420,7 +449,7 @@ public static class MiniValidator
             {
                 RuntimeHelpers.EnsureSufficientExecutionStack();
 
-                var validateTask = TryValidateEnumerable(targets, serviceProvider, recurse, allowAsync, workingErrors, validatedObjects, cancellationToken, validationResults, prefix, currentDepth);
+                var validateTask = TryValidateEnumerable(targets, serviceProvider, recurse, allowAsync, workingErrors, validatedObjects, cancellationToken, validationResults, enumerablePrefix ?? prefix, currentDepth);
 
                 try
                 {
@@ -448,49 +477,39 @@ public static class MiniValidator
                     {
                         RuntimeHelpers.EnsureSufficientExecutionStack();
 
+                        var memberPrefix = $"{prefix}{memberDetails.Name}";
+                        ValueTask<bool> validateTask;
                         if (memberDetails.IsEnumerable && memberValue is IEnumerable memberValues)
                         {
-                            var thePrefix = $"{prefix}{memberDetails.Name}";
-
-                            var validateTask = TryValidateEnumerable(memberValues, serviceProvider, recurse, allowAsync, workingErrors, validatedObjects, cancellationToken, validationResults, thePrefix, currentDepth);
-                            try
-                            {
-                                ThrowIfAsyncNotAllowed(validateTask.IsCompleted, allowAsync);
-                            }
-                            catch (Exception)
-                            {
-                                // Always observe the ValueTask
-                                _ = await validateTask.ConfigureAwait(false);
-                                throw;
-                            }
-
-                            isValid = await validateTask.ConfigureAwait(false) && isValid;
+                            validateTask = _typeDetailsCache.Get(memberValue.GetType()).HasValidationAttributes
+                                ? TryValidateImpl(memberValue, serviceProvider, recurse, allowAsync, workingErrors, validatedObjects, cancellationToken, validationResults, memberPrefix + ".", currentDepth, enumerablePrefix: memberPrefix)
+                                : TryValidateEnumerable(memberValues, serviceProvider, recurse, allowAsync, workingErrors, validatedObjects, cancellationToken, validationResults, memberPrefix, currentDepth);
                         }
-                        else if (!memberDetails.IsEnumerable)
+                        else
                         {
-                            var thePrefix = $"{prefix}{memberDetails.Name}."; // <-- Note trailing '.' here
-
-                            var validateTask = TryValidateImpl(memberValue, serviceProvider, recurse, allowAsync, workingErrors, validatedObjects, cancellationToken, validationResults, thePrefix, currentDepth + 1);
-                            try
-                            {
-                                ThrowIfAsyncNotAllowed(validateTask.IsCompleted, allowAsync);
-                            }
-                            catch (Exception)
-                            {
-                                // Always observe the ValueTask
-                                _ = await validateTask.ConfigureAwait(false);
-                                throw;
-                            }
-
-                            isValid = await validateTask.ConfigureAwait(false) && isValid;
+                            validateTask = TryValidateImpl(memberValue, serviceProvider, recurse, allowAsync, workingErrors, validatedObjects, cancellationToken, validationResults, memberPrefix + ".", currentDepth + 1,
+                                enumerablePrefix: memberValue is IEnumerable && _typeDetailsCache.Get(memberValue.GetType()).HasValidationAttributes ? memberPrefix : null);
                         }
+
+                        try
+                        {
+                            ThrowIfAsyncNotAllowed(validateTask.IsCompleted, allowAsync);
+                        }
+                        catch (Exception)
+                        {
+                            // Always observe the ValueTask
+                            _ = await validateTask.ConfigureAwait(false);
+                            throw;
+                        }
+
+                        isValid = await validateTask.ConfigureAwait(false) && isValid;
                     }
                 }
             }
         }
 
         // Prefer IAsyncValidatableObject.ValidateAsync over the inherited IValidatableObject.Validate, matching Validator.TryValidateObjectAsync
-        if (target is IAsyncValidatableObject asyncValidatable)
+        if (runObjectCallback && target is IAsyncValidatableObject asyncValidatable)
         {
             ThrowIfAsyncNotAllowed(allowAsync);
 
@@ -508,7 +527,7 @@ public static class MiniValidator
                 }
             }
         }
-        else if (target is IValidatableObject validatable)
+        else if (runObjectCallback && target is IValidatableObject validatable)
         {
             // Reset validation context
             validationContext.MemberName = null;
@@ -530,6 +549,26 @@ public static class MiniValidator
         {
             return member.DisplayAttribute?.GetName() ?? member.Name;
         }
+    }
+
+    private static bool HasRecursiveValidation(Type type)
+    {
+        var details = _typeDetailsCache.Get(type);
+        return details.HasValidationAttributes || details.Members.Any(m => m.Recurse);
+    }
+
+    private static ValueTask<bool> TryValidateAttributes(
+        object? value, ValidationContext context, List<ValidationResult> results, ValidationAttribute[] attributes,
+        bool hasAsyncAttributes, bool allowAsync, CancellationToken cancellationToken)
+    {
+#if NET11_0_OR_GREATER
+        if (hasAsyncAttributes)
+        {
+            ThrowIfAsyncNotAllowed(allowAsync);
+            return new(Validator.TryValidateValueAsync(value, context, results, attributes, cancellationToken));
+        }
+#endif
+        return ValueTask.FromResult(Validator.TryValidateValue(value!, context, results, attributes));
     }
 
     private static void ThrowIfAsyncNotAllowed(bool taskCompleted, bool allowAsync)
