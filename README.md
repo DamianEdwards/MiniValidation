@@ -37,6 +37,19 @@ class Widget
 
 MiniValidation also applies the default `[Required]` validation to non-nullable reference properties and fields declared with C#'s `required` modifier. The modifier alone does not add validation to nullable members or value types, and an explicit `[Required]` (including derived attributes) takes precedence.
 
+### Validate a C# union (.NET 11+)
+
+With recursion enabled, MiniValidation validates the active case through the union's public `Value` property. Error keys include `Value`, matching the default ASP.NET Core MVC and Minimal API validation paths. A default union with no active value has no case to validate.
+
+```csharp
+Pet pet = new Cat(null);
+MiniValidator.TryValidate(new Request(pet), out var errors); // Pet.Value.Name
+
+record Request(Pet Pet);
+union Pet(Cat, int);
+record Cat([property: Required] string? Name);
+```
+
 ### Use services from validators
 
 ```csharp
