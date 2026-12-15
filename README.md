@@ -1,5 +1,5 @@
 # MiniValidation
-A minimalistic validation library built atop the existing features in .NET's `System.ComponentModel.DataAnnotations` namespace. Adds support for single-line validation calls and recursion with cycle detection.
+A minimalistic validation library built atop the existing features in .NET's `System.ComponentModel.DataAnnotations` namespace. Adds support for single-line validation calls for public properties and fields, plus recursion with cycle detection.
 
 Supports .NET 10 and later.
 
@@ -35,7 +35,7 @@ class Widget
 }
 ```
 
-MiniValidation also applies the default `[Required]` validation to non-nullable reference properties declared with C#'s `required` modifier. The modifier alone does not add validation to nullable properties or value types, and an explicit `[Required]` (including derived attributes) takes precedence.
+MiniValidation also applies the default `[Required]` validation to non-nullable reference properties and fields declared with C#'s `required` modifier. The modifier alone does not add validation to nullable members or value types, and an explicit `[Required]` (including derived attributes) takes precedence.
 
 ### Use services from validators
 

@@ -65,6 +65,24 @@ public class AsyncValidation
 
 #if NET11_0_OR_GREATER
     [Fact]
+    public async Task AsyncValidationAttribute_On_Field_Requires_Async_And_Reports_Field_Error()
+    {
+        var thingToValidate = new TestTypeWithAsyncField();
+
+        Assert.Throws<ArgumentException>("target", () => MiniValidator.TryValidate(thingToValidate, out _));
+        var (isValid, errors) = await MiniValidator.TryValidateAsync(thingToValidate);
+
+        Assert.False(isValid);
+        Assert.Equal(nameof(TestTypeWithAsyncField.Name), Assert.Single(errors).Key);
+    }
+
+    private class TestTypeWithAsyncField
+    {
+        [TestAsync]
+        public string Name = "disallowed";
+    }
+
+    [Fact]
     public async Task TryValidateAsync_Invalid_When_AsyncValidationAttribute_Is_Invalid()
     {
         var thingToValidate = new TestTypeWithAsyncAttribute { Name = "disallowed" };
