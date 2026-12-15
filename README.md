@@ -1,7 +1,7 @@
 # MiniValidation
 A minimalistic validation library built atop the existing features in .NET's `System.ComponentModel.DataAnnotations` namespace. Adds support for single-line validation calls and recursion with cycle detection.
 
-Supports .NET Standard 2.0 compliant runtimes.
+Supports .NET 10 and later.
 
 ## Installation
 [![Nuget](https://img.shields.io/nuget/v/MiniValidation)](https://www.nuget.org/packages/MiniValidation/)
@@ -67,6 +67,54 @@ class Widget : IValidatableObject
     }
 }
 ```
+
+### Async validation
+
+Objects that implement `IAsyncValidatableObject` (and, on .NET 11+, properties decorated with attributes derived from `AsyncValidationAttribute`) require async validation. Validate them with `TryValidateAsync`, which optionally accepts a `CancellationToken` that is passed to async validators:
+
+```csharp
+var widget = new Widget { Name = "Shinerizer" };
+
+var (isValid, errors) = await MiniValidator.TryValidateAsync(widget);
+
+class Widget : IAsyncValidatableObject
+{
+    [Required, MinLength(3)]
+    public string Name { get; set; }
+
+    public async IAsyncEnumerable<ValidationResult> ValidateAsync(ValidationContext validationContext, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        var widgetsService = (IWidgetsService)validationContext.GetService(typeof(IWidgetsService))!;
+
+        if (await widgetsService.NameExistsAsync(Name, cancellationToken))
+        {
+            yield return new($"A widget named '{Name}' already exists.", new[] { nameof(Name) });
+        }
+    }
+
+    public IEnumerable<ValidationResult> Validate(ValidationContext validationContext) =>
+        throw new NotSupportedException("Use async validation instead.");
+}
+```
+
+When an object implements `IAsyncValidatableObject`, MiniValidation calls `ValidateAsync` instead of the inherited `IValidatableObject.Validate` method.
+
+Calling `TryValidate` on an object graph that requires async validation throws unless `allowAsync: true` is passed, in which case async validation is performed synchronously by blocking on it.
+
+#### `IAsyncValidatableObject` changes in v0.11
+
+.NET 11 adds `System.ComponentModel.DataAnnotations.IAsyncValidatableObject`. Starting with v0.11, MiniValidation aligns with it:
+
+- **.NET 11+**: MiniValidation no longer defines its own `IAsyncValidatableObject` and uses the interface from `System.ComponentModel.DataAnnotations`. `AsyncValidationAttribute`s on properties are also supported.
+- **.NET 10**: `MiniValidation.IAsyncValidatableObject` has the same shape as the .NET 11 interface.
+
+This is a breaking change for types implementing the previous MiniValidation interface. To migrate:
+
+1. Change `Task<IEnumerable<ValidationResult>> ValidateAsync(ValidationContext validationContext)` to `IAsyncEnumerable<ValidationResult> ValidateAsync(ValidationContext validationContext, CancellationToken cancellationToken = default)`, typically as an `async` iterator that `yield return`s each result.
+2. Implement `IEnumerable<ValidationResult> Validate(ValidationContext validationContext)`, since the interface now extends `IValidatableObject`. It's used by code that validates synchronously, e.g. `Validator.TryValidateObject`.
+3. When targeting .NET 11 or later, remove any fully-qualified references to `MiniValidation.IAsyncValidatableObject`.
+
+v0.11 also drops support for .NET Standard 2.0 and .NET 8.
 
 ### Console app
 
@@ -148,7 +196,7 @@ Widget 'MiniValidation' is valid!
 Widget 'MiniValidation' is valid!
 ```
 
-### Web app (.NET 8+)
+### Web app (.NET 10+)
 ```csharp
 using System.ComponentModel.DataAnnotations;
 using MiniValidation;
