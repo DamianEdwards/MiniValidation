@@ -105,6 +105,8 @@ class WidgetValidator : IValidate<Widget>
 
 Register validators for the runtime type of the object being validated. Their errors are combined with attribute and self-validation errors. When recursion is enabled, registered validators also run for objects reached through public properties and fields, including collections and their elements. `[SkipRecursion]` prevents validation of the descendant, not validation of attributes on the member itself.
 
+When the service provider implements `IServiceProviderIsService` (as the built-in `Microsoft.Extensions.DependencyInjection` container does), MiniValidation checks validator registrations without creating validator instances. Validators are then resolved only for objects that are actually validated. Other service providers may create validators while MiniValidation searches the object graph for registered validators.
+
 ### Async validation
 
 Objects that implement `IAsyncValidatableObject` (and, on .NET 11+, properties or fields decorated with attributes derived from `AsyncValidationAttribute`) require async validation. Validate them with `TryValidateAsync`, which optionally accepts a `CancellationToken` that is passed to those objects and attributes:

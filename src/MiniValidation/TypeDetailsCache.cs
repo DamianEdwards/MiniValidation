@@ -199,8 +199,11 @@ internal class TypeDetailsCache
             else if (!memberTypeIsNonValidatable)
             {
                 // Retain pruned members for provider-based discovery without compiling unused getters.
-                Func<object, object?> getter = member is PropertyInfo property ? property.GetValue : ((FieldInfo)member).GetValue;
-                (externalCandidates ??= new()).Add(new(member.Name, null, memberType, getter, validationAttributes, false, false, enumerableType));
+                Func<object, object?> getter = member is PropertyInfo property
+                    ? target => property.GetValue(target, BindingFlags.DoNotWrapExceptions, binder: null, index: null, culture: null)
+                    : ((FieldInfo)member).GetValue;
+                var externalEnumerableType = memberType.IsArray ? GetExternalEnumerableType(memberType) : enumerableType;
+                (externalCandidates ??= new()).Add(new(member.Name, null, memberType, getter, validationAttributes, false, false, externalEnumerableType));
             }
 
             void AddMember(bool recurse, Type? enumerableType)
@@ -492,7 +495,18 @@ internal class TypeDetailsCache
         return false;
     }
 
-    internal static Type? GetEnumerableType(Type type)
+    internal static Type? GetExternalEnumerableType(Type type)
+    {
+        if (type.IsArray)
+        {
+            var elementType = type.GetElementType()!;
+            return IsSupportedMemberType(elementType) ? elementType : null;
+        }
+
+        return GetEnumerableType(type);
+    }
+
+    private static Type? GetEnumerableType(Type type)
     {
         if (type.IsInterface && type.IsGenericType && type.GetGenericTypeDefinition() == typeof(IEnumerable<>))
         {

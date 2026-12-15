@@ -158,6 +158,49 @@ public class ExternalValidators
     }
 
     [Fact]
+    public void TryValidate_Uses_Runtime_Element_Type_In_Otherwise_Unvalidated_Array_Field()
+    {
+        using var serviceProvider = new ServiceCollection()
+            .AddSingleton<IValidate<SealedExternalChild>, SealedExternalChildValidator>()
+            .BuildServiceProvider();
+        var target = new PolymorphicArrayFieldContainer();
+
+        Assert.False(MiniValidator.TryValidate(target, serviceProvider, out var errors));
+        Assert.Equal(2, errors.Count);
+        Assert.Contains($"{nameof(target.Children)}[0].{nameof(SealedExternalChild.Code)}", errors.Keys);
+        Assert.Contains($"{nameof(target.Grid)}[0].{nameof(SealedExternalChild.Code)}", errors.Keys);
+    }
+
+    [Fact]
+    public void TryValidate_Propagates_Exceptions_From_A_Property_Visited_For_External_Validation()
+    {
+        using var serviceProvider = new ServiceCollection()
+            .AddSingleton<IValidate<SealedExternalChild>, SealedExternalChildValidator>()
+            .BuildServiceProvider();
+
+        Assert.Throws<InvalidOperationException>(() => MiniValidator.TryValidate(new ThrowingExternalPropertyContainer(), serviceProvider, out _));
+    }
+
+    [Fact]
+    public void TryValidate_Does_Not_Activate_Validator_For_Null_Property_Or_Read_Unregistered_Property()
+    {
+        var activations = 0;
+        using var serviceProvider = new ServiceCollection()
+            .AddTransient<IValidate<SealedExternalChild>>(_ =>
+            {
+                activations++;
+                return new SealedExternalChildValidator();
+            })
+            .BuildServiceProvider();
+        var target = new NullChildContainer();
+
+        Assert.True(MiniValidator.RequiresValidation(target.GetType(), serviceProvider));
+        Assert.True(MiniValidator.TryValidate(target, serviceProvider, out var errors));
+        Assert.Empty(errors);
+        Assert.Equal(0, activations);
+    }
+
+    [Fact]
     public void TryValidate_Aggregates_Required_Field_And_External_Errors_For_Array_And_Element()
     {
         using var serviceProvider = new ServiceCollection()
@@ -220,6 +263,42 @@ public class ExternalValidators
 
         Assert.Equal("Validator 1", Assert.Single(firstErrors[""]));
         Assert.Equal("Validator 2", Assert.Single(secondErrors[""]));
+    }
+
+    [Fact]
+    public void TryValidate_Resolves_A_Transient_Validator_Once_Per_Nested_Object()
+    {
+        TransientExternalValidator.Reset();
+        using var serviceProvider = new ServiceCollection()
+            .AddTransient<IValidate<TransientExternalTarget>, TransientExternalValidator>()
+            .BuildServiceProvider();
+        var target = new
+        {
+            First = new TransientExternalTarget(),
+            Second = new TransientExternalTarget()
+        };
+
+        Assert.False(MiniValidator.TryValidate(target, serviceProvider, out var firstErrors));
+        Assert.False(MiniValidator.TryValidate(target, serviceProvider, out var secondErrors));
+
+        Assert.Equal(new[] { "Validator 1", "Validator 2" }, firstErrors.Values.SelectMany(errors => errors).OrderBy(error => error));
+        Assert.Equal(new[] { "Validator 3", "Validator 4" }, secondErrors.Values.SelectMany(errors => errors).OrderBy(error => error));
+    }
+
+    [Fact]
+    public void TryValidate_Does_Not_Activate_Another_Transient_For_A_Shared_Child()
+    {
+        TransientExternalValidator.Reset();
+        using var serviceProvider = new ServiceCollection()
+            .AddTransient<IValidate<TransientExternalTarget>, TransientExternalValidator>()
+            .BuildServiceProvider();
+        var child = new TransientExternalTarget();
+        var target = new[] { new { Child = child }, new { Child = child } };
+
+        Assert.False(MiniValidator.TryValidate(target, serviceProvider, out var errors));
+        Assert.Equal("Validator 1", Assert.Single(Assert.Single(errors).Value));
+        Assert.False(MiniValidator.TryValidate(child, serviceProvider, out var directErrors));
+        Assert.Equal("Validator 2", Assert.Single(directErrors[""]));
     }
 
     [Fact]
@@ -371,6 +450,28 @@ public class ExternalValidators
     private sealed class ExternalArrayFieldContainer
     {
         public SealedExternalChild[] Children = { new() { Code = "valid" }, new() { Code = "no" } };
+    }
+
+    private sealed class PolymorphicArrayFieldContainer
+    {
+        public object[] Children = { new SealedExternalChild { Code = "no" } };
+        public SealedExternalChild[,] Grid = { { new() { Code = "no" } } };
+    }
+
+    private sealed class ThrowingExternalPropertyContainer
+    {
+        public SealedExternalChild Child => throw new InvalidOperationException("Failed to load child.");
+    }
+
+    private sealed class NullChildContainer
+    {
+        public SealedExternalChild? Child { get; set; }
+
+        public UnregisteredChild Unregistered => throw new InvalidOperationException("Getter should not be read.");
+    }
+
+    private sealed class UnregisteredChild
+    {
     }
 
     private sealed class FieldWidget
