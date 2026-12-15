@@ -3,10 +3,6 @@ name: PRs
 on:
   pull_request:
     branches: [main]
-    paths-ignore:
-      - "**/*.md"
-      - "**/*.gitignore"
-      - "**/*.gitattributes"
 
   workflow_dispatch:
 
