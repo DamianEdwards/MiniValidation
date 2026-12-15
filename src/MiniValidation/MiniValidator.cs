@@ -1,12 +1,15 @@
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel.DataAnnotations;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace MiniValidation;
 
@@ -16,12 +19,18 @@ namespace MiniValidation;
 /// </summary>
 /// <remarks>
 /// On a type with validation attributes, direct member validation runs first, followed by type attributes and then the object's
-/// validation callback. A failed stage skips later stages on that object but does not prevent validation of its descendants.
+/// validation callback and any registered external validators. A failed stage skips later stages on that object but does not prevent
+/// validation of its descendants.
 /// </remarks>
 public static class MiniValidator
 {
     private static readonly TypeDetailsCache _typeDetailsCache = new();
     private static readonly IDictionary<string, string[]> _emptyErrors = new ReadOnlyDictionary<string, string[]>(new Dictionary<string, string[]>());
+    private static readonly ConcurrentDictionary<Type, ExternalValidateDelegate> _externalValidateDelegates = new();
+    private static readonly ConcurrentDictionary<Type, ExternalValidateAsyncDelegate> _externalValidateAsyncDelegates = new();
+
+    private delegate IEnumerable<ValidationResult>? ExternalValidateDelegate(object validator, object target, ValidationContext validationContext);
+    private delegate Task<IEnumerable<ValidationResult>> ExternalValidateAsyncDelegate(object validator, object target, ValidationContext validationContext);
 
     /// <summary>
     /// Gets or sets the maximum depth allowed when validating an object with recursion enabled.
@@ -55,6 +64,33 @@ public static class MiniValidator
 
         var details = _typeDetailsCache.Get(targetType);
         return details.HasValidationAttributes || details.Members.Any(m => m.HasValidationAttributes || recurse);
+    }
+
+    /// <summary>
+    /// Determines if the specified <see cref="Type"/> has anything to validate, including external validators resolved from a service provider.
+    /// </summary>
+    /// <remarks>
+    /// Objects of types with nothing to validate will always return <c>true</c> when passed to <see cref="TryValidate{TTarget}(TTarget, bool, out IDictionary{string, string[]})"/>.
+    /// </remarks>
+    /// <param name="targetType">The <see cref="Type"/>.</param>
+    /// <param name="serviceProvider">The service provider to use when resolving external validators.</param>
+    /// <param name="recurse"><c>true</c> to recursively check descendant types; if <c>false</c> only simple values directly on the target type are checked.</param>
+    /// <returns><c>true</c> if <paramref name="targetType"/> has anything to validate, <c>false</c> if not.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="targetType"/> or <paramref name="serviceProvider"/> is <c>null</c>.</exception>
+    public static bool RequiresValidation(Type targetType, IServiceProvider serviceProvider, bool recurse = true)
+    {
+        if (targetType is null)
+        {
+            throw new ArgumentNullException(nameof(targetType));
+        }
+
+        if (serviceProvider is null)
+        {
+            throw new ArgumentNullException(nameof(serviceProvider));
+        }
+
+        return RequiresValidation(targetType, recurse)
+            || RequiresExternalValidation(targetType, serviceProvider, recurse, new HashSet<Type>());
     }
 
     /// <summary>
@@ -179,7 +215,7 @@ public static class MiniValidator
             throw new ArgumentNullException(nameof(target));
         }
 
-        if (!RequiresValidation(target.GetType(), recurse))
+        if (serviceProvider is null && !RequiresValidation(target.GetType(), recurse))
         {
             errors = _emptyErrors;
 
@@ -197,10 +233,10 @@ public static class MiniValidator
             throw new ArgumentException($"The target type {target.GetType().Name} requires async validation. Call the '{nameof(TryValidateAsync)}' method instead.", nameof(target));
         }
 
-        var validatedObjects = new Dictionary<object, bool?>();
+        var validationState = new ValidationState();
         var workingErrors = new Dictionary<string, List<string>>();
 
-        var validateTask = TryValidateImpl(target, serviceProvider, recurse, allowAsync, workingErrors, validatedObjects, CancellationToken.None);
+        var validateTask = TryValidateImpl(target, serviceProvider, recurse, allowAsync, workingErrors, validationState, CancellationToken.None);
 
         bool isValid;
 
@@ -304,7 +340,7 @@ public static class MiniValidator
 
         IDictionary<string, string[]>? errors;
 
-        if (!RequiresValidation(target.GetType(), recurse))
+        if (serviceProvider is null && !RequiresValidation(target.GetType(), recurse))
         {
             errors = _emptyErrors;
 
@@ -312,9 +348,9 @@ public static class MiniValidator
             return ValueTask.FromResult((true, errors));
         }
 
-        var validatedObjects = new Dictionary<object, bool?>();
+        var validationState = new ValidationState();
         var workingErrors = new Dictionary<string, List<string>>();
-        var validationTask = TryValidateImpl(target, serviceProvider, recurse, allowAsync: true, workingErrors, validatedObjects, cancellationToken);
+        var validationTask = TryValidateImpl(target, serviceProvider, recurse, allowAsync: true, workingErrors, validationState, cancellationToken);
 
         if (validationTask.IsCompleted)
         {
@@ -343,7 +379,7 @@ public static class MiniValidator
         bool recurse,
         bool allowAsync,
         Dictionary<string, List<string>> workingErrors,
-        Dictionary<object, bool?> validatedObjects,
+        ValidationState validationState,
         CancellationToken cancellationToken,
         List<ValidationResult>? validationResults = null,
         string? prefix = null,
@@ -364,6 +400,7 @@ public static class MiniValidator
         }
 
         // Once we get to this point we have to box the target in order to track whether we've validated it or not
+        var validatedObjects = validationState.ValidatedObjects;
         if (validatedObjects.TryGetValue(target, out var result))
         {
             // If there's a null result it means this object is the one currently being validated
@@ -412,7 +449,9 @@ public static class MiniValidator
                 (member.Recurse
                  || typeof(IValidatableObject).IsAssignableFrom(memberValueType)
                  || typeof(IAsyncValidatableObject).IsAssignableFrom(memberValueType)
-                 || HasRecursiveValidation(memberValueType)))
+                 || HasRecursiveValidation(memberValueType)
+                 || (serviceProvider is not null && currentDepth <= MaxDepth
+                     && RequiresExternalValidation(memberValueType, serviceProvider, recurse: true, new HashSet<Type>(), validationState))))
             {
                 membersToRecurse!.Add(member, memberValue);
             }
@@ -444,12 +483,25 @@ public static class MiniValidator
 
         if (recurse && currentDepth <= MaxDepth)
         {
+            if (serviceProvider is not null)
+            {
+                foreach (var member in typeDetails.ExternalCandidates)
+                {
+                    if (RequiresExternalValidation(member.Type, serviceProvider, recurse: true, new HashSet<Type>(), validationState)
+                        && member.GetValue(target) is { } memberValue
+                        && !TypeDetailsCache.IsNonValidatableType(memberValue.GetType()))
+                    {
+                        membersToRecurse!.Add(member, memberValue);
+                    }
+                }
+            }
+
             // Validate IEnumerable
             if (target is IEnumerable targets)
             {
                 RuntimeHelpers.EnsureSufficientExecutionStack();
 
-                var validateTask = TryValidateEnumerable(targets, serviceProvider, recurse, allowAsync, workingErrors, validatedObjects, cancellationToken, validationResults, enumerablePrefix ?? prefix, currentDepth);
+                var validateTask = TryValidateEnumerable(targets, serviceProvider, recurse, allowAsync, workingErrors, validationState, cancellationToken, validationResults, enumerablePrefix ?? prefix, currentDepth);
 
                 try
                 {
@@ -481,13 +533,14 @@ public static class MiniValidator
                         ValueTask<bool> validateTask;
                         if (memberDetails.IsEnumerable && memberValue is IEnumerable memberValues)
                         {
+                            // Collections with type attributes validate themselves, including registered validators, in TryValidateImpl.
                             validateTask = _typeDetailsCache.Get(memberValue.GetType()).HasValidationAttributes
-                                ? TryValidateImpl(memberValue, serviceProvider, recurse, allowAsync, workingErrors, validatedObjects, cancellationToken, validationResults, memberPrefix + ".", currentDepth, enumerablePrefix: memberPrefix)
-                                : TryValidateEnumerable(memberValues, serviceProvider, recurse, allowAsync, workingErrors, validatedObjects, cancellationToken, validationResults, memberPrefix, currentDepth);
+                                ? TryValidateImpl(memberValue, serviceProvider, recurse, allowAsync, workingErrors, validationState, cancellationToken, validationResults, memberPrefix + ".", currentDepth, enumerablePrefix: memberPrefix)
+                                : TryValidateEnumerable(memberValues, serviceProvider, recurse, allowAsync, workingErrors, validationState, cancellationToken, validationResults, memberPrefix, currentDepth, validateCollection: true);
                         }
                         else
                         {
-                            validateTask = TryValidateImpl(memberValue, serviceProvider, recurse, allowAsync, workingErrors, validatedObjects, cancellationToken, validationResults, memberPrefix + ".", currentDepth + 1,
+                            validateTask = TryValidateImpl(memberValue, serviceProvider, recurse, allowAsync, workingErrors, validationState, cancellationToken, validationResults, memberPrefix + ".", currentDepth + 1,
                                 enumerablePrefix: memberValue is IEnumerable && _typeDetailsCache.Get(memberValue.GetType()).HasValidationAttributes ? memberPrefix : null);
                         }
 
@@ -540,6 +593,12 @@ public static class MiniValidator
             }
         }
 
+        // Registered validators belong to the object-callback stage, so failed type-attribute stages skip them too.
+        if (runObjectCallback && serviceProvider is not null)
+        {
+            isValid = await ValidateWithExternalValidators(target, targetType, serviceProvider, validationContext, validationState, allowAsync, workingErrors, prefix, cancellationToken).ConfigureAwait(false) && isValid;
+        }
+
         // Update state of target in tracking dictionary
         validatedObjects[target] = isValid;
 
@@ -587,18 +646,264 @@ public static class MiniValidator
         }
     }
 
+    private static async ValueTask<bool> ValidateWithExternalValidators(
+        object target, Type targetType, IServiceProvider serviceProvider, ValidationContext validationContext,
+        ValidationState validationState, bool allowAsync, Dictionary<string, List<string>> workingErrors, string? prefix, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        validationContext.MemberName = null;
+        validationContext.DisplayName = validationContext.ObjectType.Name;
+
+        var externalResults = ValidateExternal(target, targetType, serviceProvider, validationContext, validationState);
+        var isValid = externalResults is null || ProcessValidationResults(externalResults, workingErrors, prefix);
+
+        var externalAsyncResults = await ValidateExternalAsync(target, targetType, serviceProvider, validationContext, validationState, allowAsync, cancellationToken).ConfigureAwait(false);
+        return (externalAsyncResults is null || ProcessValidationResults(externalAsyncResults, workingErrors, prefix)) && isValid;
+    }
+
+    private static IEnumerable<ValidationResult>? ValidateExternal(object target, Type targetType, IServiceProvider serviceProvider, ValidationContext validationContext, ValidationState validationState)
+    {
+        var validatorServiceType = typeof(IValidate<>).MakeGenericType(targetType);
+        var validators = validationState.ResolveValidators(serviceProvider, validatorServiceType);
+        if (validators is null)
+        {
+            return null;
+        }
+
+        List<ValidationResult>? results = null;
+        var validate = _externalValidateDelegates.GetOrAdd(targetType, CreateExternalValidateDelegate);
+        foreach (var validator in validators)
+        {
+            var validatorResults = validate(validator, target, validationContext);
+            if (validatorResults is null)
+            {
+                continue;
+            }
+
+            results ??= new();
+            results.AddRange(validatorResults);
+        }
+
+        return results;
+    }
+
+    private static async ValueTask<IEnumerable<ValidationResult>?> ValidateExternalAsync(
+        object target,
+        Type targetType,
+        IServiceProvider serviceProvider,
+        ValidationContext validationContext,
+        ValidationState validationState,
+        bool allowAsync,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var validatorServiceType = typeof(IAsyncValidate<>).MakeGenericType(targetType);
+        var validators = validationState.ResolveValidators(serviceProvider, validatorServiceType);
+        if (validators is null)
+        {
+            return null;
+        }
+
+        ThrowIfAsyncNotAllowed(allowAsync);
+
+        List<ValidationResult>? results = null;
+        var validate = _externalValidateAsyncDelegates.GetOrAdd(targetType, CreateExternalValidateAsyncDelegate);
+        foreach (var validator in validators)
+        {
+            var validatorResults = await validate(validator, target, validationContext).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (validatorResults is null)
+            {
+                continue;
+            }
+
+            results ??= new();
+            results.AddRange(validatorResults);
+        }
+
+        return results;
+    }
+
+    private static List<object>? GetExternalValidators(IServiceProvider serviceProvider, Type validatorServiceType)
+    {
+        var enumerableServiceType = typeof(IEnumerable<>).MakeGenericType(validatorServiceType);
+        var enumerableService = serviceProvider.GetService(enumerableServiceType);
+        if (enumerableService is IEnumerable enumerable)
+        {
+            List<object>? validators = null;
+            foreach (var validator in enumerable)
+            {
+                if (validator is null)
+                {
+                    continue;
+                }
+
+                if (!validatorServiceType.IsInstanceOfType(validator))
+                {
+                    throw new InvalidOperationException($"Service provider returned a service that is not assignable to {validatorServiceType}.");
+                }
+
+                validators ??= new();
+                validators.Add(validator);
+            }
+
+            if (validators is not null)
+            {
+                return validators;
+            }
+        }
+        else if (enumerableService is not null)
+        {
+            throw new InvalidOperationException($"Service provider returned a service that is not assignable to {enumerableServiceType}.");
+        }
+
+        var service = serviceProvider.GetService(validatorServiceType);
+        if (service is null)
+        {
+            return null;
+        }
+
+        if (!validatorServiceType.IsInstanceOfType(service))
+        {
+            throw new InvalidOperationException($"Service provider returned a service that is not assignable to {validatorServiceType}.");
+        }
+
+        return new List<object> { service };
+    }
+
+    private static bool RequiresExternalValidation(Type targetType, IServiceProvider serviceProvider, bool recurse, HashSet<Type> visited, ValidationState? validationState = null)
+    {
+        if (TypeDetailsCache.IsNonValidatableType(targetType) || !visited.Add(targetType))
+        {
+            return false;
+        }
+
+        if (HasValidators(typeof(IValidate<>).MakeGenericType(targetType))
+            || HasValidators(typeof(IAsyncValidate<>).MakeGenericType(targetType)))
+        {
+            return true;
+        }
+
+        if (!recurse)
+        {
+            return false;
+        }
+
+        var enumerableType = TypeDetailsCache.GetExternalEnumerableType(targetType);
+        if (enumerableType is not null
+            && ((!enumerableType.IsSealed && !TypeDetailsCache.IsNonValidatableType(enumerableType))
+                || RequiresExternalValidation(enumerableType, serviceProvider, recurse, visited, validationState)))
+        {
+            return true;
+        }
+
+        var typeDetails = _typeDetailsCache.Get(targetType);
+        return typeDetails.Members.Any(member => !member.SkipRecursion && RequiresExternalValidation(member.Type, serviceProvider, recurse, visited, validationState))
+            || typeDetails.ExternalCandidates.Any(member => RequiresExternalValidation(member.Type, serviceProvider, recurse, visited, validationState));
+
+        bool HasValidators(Type serviceType)
+        {
+            // Prefer a registration-only lookup so discovery doesn't activate validators.
+            if (serviceProvider.GetService(typeof(IServiceProviderIsService)) is IServiceProviderIsService isService)
+            {
+                return isService.IsService(serviceType);
+            }
+
+            return validationState is null
+                ? GetExternalValidators(serviceProvider, serviceType) is not null
+                : validationState.ProbeValidators(serviceProvider, serviceType);
+        }
+    }
+
+    private sealed class ValidationState
+    {
+        // A null value records a known registration whose prefetched instances have been consumed.
+        private Dictionary<Type, List<object>?>? _validatorRegistrations;
+
+        public Dictionary<object, bool?> ValidatedObjects { get; } = new();
+
+        public bool ProbeValidators(IServiceProvider serviceProvider, Type serviceType)
+        {
+            if (_validatorRegistrations?.ContainsKey(serviceType) == true)
+            {
+                return true;
+            }
+
+            if (GetExternalValidators(serviceProvider, serviceType) is not { } validators)
+            {
+                return false;
+            }
+
+            (_validatorRegistrations ??= new()).Add(serviceType, validators);
+            return true;
+        }
+
+        public List<object>? ResolveValidators(IServiceProvider serviceProvider, Type serviceType)
+        {
+            if (_validatorRegistrations is not null
+                && _validatorRegistrations.TryGetValue(serviceType, out var pending)
+                && pending is not null)
+            {
+                _validatorRegistrations[serviceType] = null;
+                return pending;
+            }
+
+            var validators = GetExternalValidators(serviceProvider, serviceType);
+            if (validators is not null)
+            {
+                (_validatorRegistrations ??= new())[serviceType] = null;
+            }
+
+            return validators;
+        }
+    }
+
+    private static ExternalValidateDelegate CreateExternalValidateDelegate(Type targetType)
+    {
+        var method = typeof(MiniValidator).GetMethod(nameof(ValidateExternalCore), BindingFlags.NonPublic | BindingFlags.Static)!.MakeGenericMethod(targetType);
+        return (ExternalValidateDelegate)Delegate.CreateDelegate(typeof(ExternalValidateDelegate), method);
+    }
+
+    private static ExternalValidateAsyncDelegate CreateExternalValidateAsyncDelegate(Type targetType)
+    {
+        var method = typeof(MiniValidator).GetMethod(nameof(ValidateExternalAsyncCore), BindingFlags.NonPublic | BindingFlags.Static)!.MakeGenericMethod(targetType);
+        return (ExternalValidateAsyncDelegate)Delegate.CreateDelegate(typeof(ExternalValidateAsyncDelegate), method);
+    }
+
+    private static IEnumerable<ValidationResult>? ValidateExternalCore<TTarget>(object validator, object target, ValidationContext validationContext)
+    {
+        return ((IValidate<TTarget>)validator).Validate((TTarget)target, validationContext);
+    }
+
+    private static Task<IEnumerable<ValidationResult>> ValidateExternalAsyncCore<TTarget>(object validator, object target, ValidationContext validationContext)
+    {
+        return ((IAsyncValidate<TTarget>)validator).ValidateAsync((TTarget)target, validationContext);
+    }
+
     private static async ValueTask<bool> TryValidateEnumerable(
         IEnumerable items,
         IServiceProvider? serviceProvider,
         bool recurse,
         bool allowAsync,
         Dictionary<string, List<string>> workingErrors,
-        Dictionary<object, bool?> validatedObjects,
+        ValidationState validationState,
         CancellationToken cancellationToken,
         List<ValidationResult>? validationResults,
         string? prefix = null,
-        int currentDepth = 0)
+        int currentDepth = 0,
+        bool validateCollection = false)
     {
+        var validatedObjects = validationState.ValidatedObjects;
+        var collectionProvider = serviceProvider is not null && validateCollection && !TypeDetailsCache.IsNonValidatableType(items.GetType())
+            ? serviceProvider
+            : null;
+        if (collectionProvider is not null && !validatedObjects.TryAdd(items, null))
+        {
+            return validatedObjects[items] != false;
+        }
+
         var isValid = true;
         // Validate each instance in the collection
         var index = 0;
@@ -611,7 +916,7 @@ public static class MiniValidator
 
             var itemPrefix = $"{prefix}[{index}].";
 
-            var validateTask = TryValidateImpl(item, serviceProvider, recurse, allowAsync, workingErrors, validatedObjects, cancellationToken, validationResults, itemPrefix, currentDepth + 1);
+            var validateTask = TryValidateImpl(item, serviceProvider, recurse, allowAsync, workingErrors, validationState, cancellationToken, validationResults, itemPrefix, currentDepth + 1);
             try
             {
                 ThrowIfAsyncNotAllowed(validateTask.IsCompleted, allowAsync);
@@ -626,6 +931,14 @@ public static class MiniValidator
             isValid = await validateTask.ConfigureAwait(false) && isValid;
             index++;
         }
+
+        if (collectionProvider is not null)
+        {
+            var validationContext = new ValidationContext(items, serviceProvider: collectionProvider, items: null);
+            isValid = await ValidateWithExternalValidators(items, items.GetType(), collectionProvider, validationContext, validationState, allowAsync, workingErrors, $"{prefix}.", cancellationToken).ConfigureAwait(false) && isValid;
+            validatedObjects[items] = isValid;
+        }
+
         return isValid;
     }
 

@@ -39,7 +39,7 @@ MiniValidation also applies the default `[Required]` validation to non-nullable 
 
 ### Validate with type-level attributes
 
-Apply a `ValidationAttribute` to a type to validate the object as a whole. On a type with these attributes, MiniValidation validates the object's properties and fields first, then its type-level attributes, then its `IValidatableObject` or `IAsyncValidatableObject` callback. If one stage fails, later stages are skipped for that object. With recursion enabled, descendants are still validated independently. Without recursion, type-level attributes still run on the root object.
+Apply a `ValidationAttribute` to a type to validate the object as a whole. On a type with these attributes, MiniValidation validates the object's properties and fields first, then its type-level attributes, then its `IValidatableObject` or `IAsyncValidatableObject` callback and any [registered external validators](#use-external-validators). If one stage fails, later stages are skipped for that object. With recursion enabled, descendants are still validated independently. Without recursion, type-level attributes still run on the root object.
 
 An error without member names is keyed by the object's path: `""` at the root, `Child` for a nested object, or `Items[0]` for a collection item. When an attribute supplies member names, the keys are relative to the object, such as `Child.Name`.
 
@@ -89,9 +89,46 @@ class Widget : IValidatableObject
 }
 ```
 
+### Use external validators
+
+External validators can be resolved from the `IServiceProvider` passed to `MiniValidator`. Register one or more `IValidate<T>` services (or `IAsyncValidate<T>` services when calling `TryValidateAsync`):
+
+```csharp
+using System.ComponentModel.DataAnnotations;
+using Microsoft.Extensions.DependencyInjection;
+using MiniValidation;
+
+var services = new ServiceCollection();
+services.AddSingleton<IValidate<Widget>, WidgetValidator>();
+using var serviceProvider = services.BuildServiceProvider();
+
+var widget = new Widget { Name = "" };
+var isValid = MiniValidator.TryValidate(widget, serviceProvider, out var errors);
+
+class Widget
+{
+    public string? Name { get; set; }
+}
+
+class WidgetValidator : IValidate<Widget>
+{
+    public IEnumerable<ValidationResult> Validate(Widget target, ValidationContext validationContext)
+    {
+        if (string.IsNullOrWhiteSpace(target.Name))
+        {
+            yield return new ValidationResult("Name is required.", new[] { nameof(Widget.Name) });
+        }
+    }
+}
+```
+
+Register validators for the runtime type of the object being validated. Their errors are combined with attribute and self-validation errors. On a type with type-level validation attributes, registered validators run in the same final stage as `IValidatableObject` or `IAsyncValidatableObject`, so they're skipped if member or type-level attribute validation fails for that object. When recursion is enabled, registered validators also run for objects reached through public properties and fields, including collections, their elements, and the active case of a C# union. `[SkipRecursion]` prevents validation of the descendant, not validation of attributes on the member itself.
+
+When the service provider implements `IServiceProviderIsService` (as the built-in `Microsoft.Extensions.DependencyInjection` container does), MiniValidation checks validator registrations without creating validator instances. Validators are then resolved only for objects that are actually validated. Other service providers may create validators while MiniValidation searches the object graph for registered validators.
+
 ### Async validation
 
-Objects that implement `IAsyncValidatableObject` (and, on .NET 11+, objects with attributes derived from `AsyncValidationAttribute` on their type, properties, or fields) require async validation. Validate them with `TryValidateAsync`, which optionally accepts a `CancellationToken` that is passed to async validators:
+Objects that implement `IAsyncValidatableObject` (and, on .NET 11+, objects with attributes derived from `AsyncValidationAttribute` on their type, properties, or fields) require async validation. Validate them with `TryValidateAsync`, which optionally accepts a `CancellationToken` that is passed to those objects and attributes:
 
 ```csharp
 var widget = new Widget { Name = "Shinerizer" };

@@ -12,7 +12,7 @@ namespace MiniValidation;
 internal class TypeDetailsCache
 {
     private static readonly MemberDetails[] _emptyMemberDetails = Array.Empty<MemberDetails>();
-    private static readonly TypeDetails _emptyDetails = new(_emptyMemberDetails, Array.Empty<ValidationAttribute>(), false, false);
+    private static readonly TypeDetails _emptyDetails = new(_emptyMemberDetails, Array.Empty<ValidationAttribute>(), false, false, _emptyMemberDetails);
     private readonly ConcurrentDictionary<Type, TypeDetails> _cache = new();
 
     public TypeDetailsCache()
@@ -55,7 +55,7 @@ internal class TypeDetailsCache
         var hasAsyncTypeAttributes = HasAsyncValidationAttributes(typeAttributes);
         if (DoNotRecurseIntoMembersOf(type))
         {
-            _cache[type] = typeAttributes.Length == 0 ? _emptyDetails : new(_emptyMemberDetails, typeAttributes, hasAsyncTypeAttributes, hasAsyncTypeAttributes);
+            _cache[type] = typeAttributes.Length == 0 ? _emptyDetails : new(_emptyMemberDetails, typeAttributes, hasAsyncTypeAttributes, hasAsyncTypeAttributes, _emptyMemberDetails);
             return hasAsyncTypeAttributes;
         }
 
@@ -77,12 +77,13 @@ internal class TypeDetailsCache
         }
 
         List<MemberDetails>? membersToValidate = null;
+        List<MemberDetails>? externalCandidates = null;
         var hasMembersOfOwnType = false;
         var hasValidatableMembers = false;
 
         foreach (var property in type.GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.FlattenHierarchy))
         {
-            if (property.GetMethod is null || property.GetIndexParameters().Length > 0)
+            if (property.GetMethod is null || property.GetIndexParameters().Length > 0 || !IsSupportedMemberType(property.PropertyType))
             {
                 continue;
             }
@@ -98,7 +99,7 @@ internal class TypeDetailsCache
 
         foreach (var field in type.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.FlattenHierarchy))
         {
-            if (field.FieldType.IsPointer || field.FieldType.IsFunctionPointer || field.FieldType.IsByRefLike || field.FieldType.IsByRef)
+            if (!IsSupportedMemberType(field.FieldType))
             {
                 continue;
             }
@@ -121,12 +122,17 @@ internal class TypeDetailsCache
                 var keepMember = member.Type != type || (typeAttributes.Length > 0 || hasValidatableMembers || HasCachedValidation(member.EnumerableType));
                 if (!keepMember)
                 {
+                    if (!member.SkipRecursion)
+                    {
+                        (externalCandidates ??= new()).Add(member);
+                    }
                     membersToValidate.RemoveAt(i);
                 }
             }
         }
 
-        _cache[type] = new(membersToValidate?.ToArray() ?? _emptyMemberDetails, typeAttributes, hasAsyncTypeAttributes, requiresAsync);
+        _cache[type] = new(membersToValidate?.ToArray() ?? _emptyMemberDetails, typeAttributes, hasAsyncTypeAttributes, requiresAsync,
+            externalCandidates?.ToArray() ?? _emptyMemberDetails);
         return requiresAsync;
 
         bool HasCachedValidation(Type? candidateType) =>
@@ -191,6 +197,15 @@ internal class TypeDetailsCache
                 hasValidatableMembers = true;
                 AddMember(recurse, validateEnumerableDirectly ? enumerableType : null);
             }
+            else if (!memberTypeIsNonValidatable)
+            {
+                // Retain pruned members for provider-based discovery without compiling unused getters.
+                Func<object, object?> getter = member is PropertyInfo property
+                    ? target => property.GetValue(target, BindingFlags.DoNotWrapExceptions, binder: null, index: null, culture: null)
+                    : ((FieldInfo)member).GetValue;
+                var externalEnumerableType = memberType.IsArray ? GetExternalEnumerableType(memberType) : enumerableType;
+                (externalCandidates ??= new()).Add(new(member.Name, null, memberType, getter, validationAttributes, false, false, externalEnumerableType));
+            }
 
             void AddMember(bool recurse, Type? enumerableType)
             {
@@ -234,6 +249,9 @@ internal class TypeDetailsCache
         || type == typeof(DateOnly)
         || type == typeof(TimeOnly)
         ;
+
+    private static bool IsSupportedMemberType(Type type) =>
+        !type.IsPointer && !type.IsFunctionPointer && !type.IsByRefLike && !type.IsByRef;
 
     internal static bool IsNonValidatableType(Type type) =>
         typeof(Delegate).IsAssignableFrom(type)
@@ -478,6 +496,17 @@ internal class TypeDetailsCache
         return false;
     }
 
+    internal static Type? GetExternalEnumerableType(Type type)
+    {
+        if (type.IsArray)
+        {
+            var elementType = type.GetElementType()!;
+            return IsSupportedMemberType(elementType) ? elementType : null;
+        }
+
+        return GetEnumerableType(type);
+    }
+
     private static Type? GetEnumerableType(Type type)
     {
         if (type.IsInterface && type.IsGenericType && type.GetGenericTypeDefinition() == typeof(IEnumerable<>))
@@ -497,7 +526,8 @@ internal class TypeDetailsCache
     }
 }
 
-internal readonly record struct TypeDetails(MemberDetails[] Members, ValidationAttribute[] ValidationAttributes, bool HasAsyncValidationAttributes, bool RequiresAsync)
+// ExternalCandidates are members pruned from built-in validation that service-provider validators may still need to visit.
+internal readonly record struct TypeDetails(MemberDetails[] Members, ValidationAttribute[] ValidationAttributes, bool HasAsyncValidationAttributes, bool RequiresAsync, MemberDetails[] ExternalCandidates)
 {
     public bool HasValidationAttributes => ValidationAttributes.Length > 0;
 }
