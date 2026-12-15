@@ -47,33 +47,29 @@ internal class TypeDetailsCache
 
     private void Visit(Type type)
     {
-        var visited = new HashSet<Type>();
-        bool requiresAsync = false;
-        Visit(type, visited, ref requiresAsync);
+        Visit(type, new HashSet<Type>());
     }
 
-    private void Visit(Type type, HashSet<Type> visited, ref bool requiresAsync)
+    // Returns whether validating an object of the specified type (or its descendants) requires async validation.
+    private bool Visit(Type type, HashSet<Type> visited)
     {
-        if (_cache.ContainsKey(type))
+        if (_cache.TryGetValue(type, out var cached))
         {
-            return;
+            return cached.RequiresAsync;
         }
 
         if (!visited.Add(type))
         {
-            return;
+            return false;
         }
 
         if (DoNotRecurseIntoPropertiesOf(type) || IsNonValidatableType(type))
         {
             _cache[type] = (_emptyPropertyDetails, false);
-            return;
+            return false;
         }
 
-        if (typeof(IAsyncValidatableObject).IsAssignableFrom(type))
-        {
-            requiresAsync = true;
-        }
+        var requiresAsync = typeof(IAsyncValidatableObject).IsAssignableFrom(type);
 
         // Find a constructor that matches the Deconstruct method (this will be the primary constuctor for record types)
         ParameterInfo[]? primaryCtorParams = null;
@@ -104,25 +100,30 @@ internal class TypeDetailsCache
             var (validationAttributes, displayAttribute, skipRecursionAttribute) = TypeDetailsCache.GetPropertyAttributes(primaryCtorParams, property);
             validationAttributes ??= Array.Empty<ValidationAttribute>();
             var hasValidationOnProperty = validationAttributes.Length > 0;
+            if (HasAsyncValidationAttributes(validationAttributes))
+            {
+                requiresAsync = true;
+            }
             var hasSkipRecursionOnProperty = skipRecursionAttribute is not null;
             var propertyTypeIsNonValidatable = IsNonValidatableType(property.PropertyType);
             var enumerableType = GetEnumerableType(property.PropertyType);
             if (enumerableType != null)
             {
-                Visit(enumerableType, visited, ref requiresAsync);
+                requiresAsync |= Visit(enumerableType, visited);
             }
 
             // Defer fully checking properties that are of the same type we're currently building the cache for.
-            // We'll remove them at the end if any other validatable properties are present.
+            // We'll remove them at the end if there is nothing to validate on the type.
             if (type == property.PropertyType && !hasSkipRecursionOnProperty)
             {
                 propertiesToValidate ??= new List<PropertyDetails>();
                 propertiesToValidate.Add(new(property.Name, displayAttribute, property.PropertyType, PropertyHelper.MakeNullSafeFastPropertyGetter(property), validationAttributes, true, enumerableType));
                 hasPropertiesOfOwnType = true;
+                hasValidatableProperties |= hasValidationOnProperty;
                 continue;
             }
 
-            Visit(property.PropertyType, visited, ref requiresAsync);
+            requiresAsync |= Visit(property.PropertyType, visited);
             var propertyTypeHasProperties = _cache.TryGetValue(property.PropertyType, out var typeCache) && typeCache.Properties.Length > 0;
             var propertyTypeIsValidatableObject = typeof(IValidatableObject).IsAssignableFrom(property.PropertyType)
                                                   || typeof(IAsyncValidatableObject).IsAssignableFrom(property.PropertyType);
@@ -162,6 +163,21 @@ internal class TypeDetailsCache
         }
 
         _cache[type] = (propertiesToValidate?.ToArray() ?? _emptyPropertyDetails, requiresAsync);
+        return requiresAsync;
+    }
+
+    internal static bool HasAsyncValidationAttributes(ValidationAttribute[] validationAttributes)
+    {
+#if NET11_0_OR_GREATER
+        foreach (var attribute in validationAttributes)
+        {
+            if (attribute is AsyncValidationAttribute)
+            {
+                return true;
+            }
+        }
+#endif
+        return false;
     }
 
     internal static bool DoNotRecurseIntoPropertiesOf(Type type) =>
@@ -174,10 +190,8 @@ internal class TypeDetailsCache
         || type == typeof(decimal)
         || type == typeof(DateTime)
         || type == typeof(DateTimeOffset)
-#if NET6_0_OR_GREATER
         || type == typeof(DateOnly)
         || type == typeof(TimeOnly)
-#endif
         ;
 
     internal static bool IsNonValidatableType(Type type) =>
@@ -236,6 +250,8 @@ internal class TypeDetailsCache
                     .Where(attr => !IsDuplicateTypeDescriptorAttribute(attr, propertyAttributes)));
         }
 
+        var hasRequiredMemberAttribute = false;
+
         foreach (var attr in customAttributes)
         {
             if (attr is ValidationAttribute validationAttr)
@@ -251,9 +267,30 @@ internal class TypeDetailsCache
             {
                 skipRecursionAttribute = skipRecursionAttr;
             }
+            else if (string.Equals(attr.GetType().FullName, "System.Runtime.CompilerServices.RequiredMemberAttribute", StringComparison.Ordinal))
+            {
+                hasRequiredMemberAttribute = true;
+            }
+        }
+
+        if (hasRequiredMemberAttribute && !property.PropertyType.IsValueType && !IsReferenceTypeNullable(property))
+        {
+            validationAttributes ??= new();
+            if (!validationAttributes.OfType<RequiredAttribute>().Any())
+            {
+                validationAttributes.Add(new RequiredAttribute());
+            }
         }
 
         return new(validationAttributes?.ToArray(), displayAttribute, skipRecursionAttribute);
+    }
+
+    private static bool IsReferenceTypeNullable(PropertyInfo property)
+    {
+        // Create context per lookup for thread safety during concurrent cache initialization
+        var nullabilityContext = new NullabilityInfoContext();
+        var nullabilityInfo = nullabilityContext.Create(property);
+        return nullabilityInfo.WriteState == NullabilityState.Nullable || nullabilityInfo.ReadState == NullabilityState.Nullable;
     }
 
     private static bool IsDuplicateTypeDescriptorAttribute(Attribute typeDescriptorAttribute, Attribute[] propertyAttributes)
@@ -304,7 +341,9 @@ internal class TypeDetailsCache
 
         if (attributeType.Assembly != typeof(ValidationAttribute).Assembly)
         {
-            for (var currentType = attributeType; currentType is not null && currentType != typeof(object); currentType = currentType.BaseType)
+            // Only compare fields declared by custom attribute types. State on framework base types (e.g. ValidationAttribute) is exposed
+            // via the public properties compared above, and their private fields can differ per instance (e.g. error message accessors).
+            for (var currentType = attributeType; currentType is not null && currentType.Assembly != typeof(ValidationAttribute).Assembly; currentType = currentType.BaseType)
             {
                 foreach (var field in currentType.GetFields(BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
                 {
@@ -409,4 +448,6 @@ internal record PropertyDetails(string Name, DisplayAttribute? DisplayAttribute,
     public bool IsEnumerable => EnumerableType != null;
 
     public bool HasValidationAttributes => ValidationAttributes.Length > 0;
+
+    public bool HasAsyncValidationAttributes { get; } = TypeDetailsCache.HasAsyncValidationAttributes(ValidationAttributes);
 }

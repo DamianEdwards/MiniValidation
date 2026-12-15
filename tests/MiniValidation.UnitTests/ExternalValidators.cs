@@ -35,6 +35,22 @@ public class ExternalValidators
     }
 
     [Fact]
+    public async Task TryValidateAsync_Aggregates_Async_Self_Validation_And_External_Validation()
+    {
+        using var serviceProvider = new ServiceCollection()
+            .AddSingleton<IAsyncValidate<TestClassLevelAsyncValidatableOnlyType>, ExternalAsyncThresholdValidator>()
+            .BuildServiceProvider();
+        var target = new TestClassLevelAsyncValidatableOnlyType { TwentyOrMore = 12 };
+
+        var (isValid, errors) = await MiniValidator.TryValidateAsync(target, serviceProvider);
+
+        Assert.False(isValid);
+        Assert.Equal(2, errors.Count);
+        Assert.Contains("must have a value greater than 20", Assert.Single(errors[""]));
+        Assert.Equal("Value is below the external threshold.", Assert.Single(errors[nameof(target.TwentyOrMore)]));
+    }
+
+    [Fact]
     public void TryValidate_Aggregates_Multiple_External_Validators()
     {
         var serviceProvider = new ServiceCollection()
@@ -227,6 +243,18 @@ public class ExternalValidators
 
             return target.Name is null || target.Name.Length < 3
                 ? new[] { new ValidationResult("Name is too short.", new[] { nameof(ExternalWidget.Name) }) }
+                : Enumerable.Empty<ValidationResult>();
+        }
+    }
+
+    private sealed class ExternalAsyncThresholdValidator : IAsyncValidate<TestClassLevelAsyncValidatableOnlyType>
+    {
+        public async Task<IEnumerable<ValidationResult>> ValidateAsync(TestClassLevelAsyncValidatableOnlyType target, ValidationContext validationContext)
+        {
+            await Task.Yield();
+
+            return target.TwentyOrMore < 30
+                ? new[] { new ValidationResult("Value is below the external threshold.", new[] { nameof(target.TwentyOrMore) }) }
                 : Enumerable.Empty<ValidationResult>();
         }
     }
