@@ -37,6 +37,22 @@ class Widget
 
 MiniValidation also applies the default `[Required]` validation to non-nullable reference properties and fields declared with C#'s `required` modifier. The modifier alone does not add validation to nullable members or value types, and an explicit `[Required]` (including derived attributes) takes precedence.
 
+### Skip validation of nested types
+
+Use `MiniValidationOptions` to avoid traversing nested objects whose types you don't control:
+
+```csharp
+var options = new MiniValidationOptions
+{
+    SuppressChildValidationTypes = new[] { typeof(ThirdPartyPayload) }
+};
+var isValid = MiniValidator.TryValidate(widget, out var errors, options);
+```
+
+Options are reusable. A configured type also matches derived types and interface implementations, including collection items. A match skips validation of the nested object and its descendants, but attributes such as `[Required]` on the parent member still run. If that member's declared type matches and it has no validation attributes, its getter is not called. A runtime-type-only match is made after reading the member. You can still validate a matching object explicitly as the root, and `[SkipRecursion]` remains available for individual members.
+
+The built-in rules already skip common framework graphs, including delegates, reflection metadata, and known JSON/dynamic types. `Uri`, `CancellationToken`, `Stream`, and ASP.NET Core form-file and form-collection types are skipped when nested, without taking dependencies on those packages.
+
 ### Validate with type-level attributes
 
 Apply a `ValidationAttribute` to a type to validate the object as a whole. On a type with these attributes, MiniValidation validates the object's properties and fields first, then its type-level attributes, then its `IValidatableObject` or `IAsyncValidatableObject` callback and any [registered external validators](#use-external-validators). If one stage fails, later stages are skipped for that object. With recursion enabled, descendants are still validated independently. Without recursion, type-level attributes still run on the root object.

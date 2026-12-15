@@ -5,6 +5,23 @@ namespace MiniValidation.UnitTests;
 public class ExternalValidators
 {
     [Fact]
+    public void Child_Suppression_Skips_External_Validation_But_Preserves_It_For_The_Root()
+    {
+        using var services = new ServiceCollection()
+            .AddSingleton<IValidate<ExternalWidget>, ExternalWidgetNameValidator>()
+            .BuildServiceProvider();
+        var child = new ExternalWidget { Name = "no" };
+        var parent = new { Child = child, Items = new[] { child } };
+        var options = new MiniValidationOptions { SuppressChildValidationTypes = new[] { typeof(ExternalWidget) } };
+
+        Assert.False(MiniValidator.TryValidate(parent, services, out _));
+        Assert.True(MiniValidator.TryValidate(parent, out var errors, options, services));
+        Assert.Empty(errors);
+        Assert.False(MiniValidator.TryValidate(child, out errors, options, services));
+        Assert.Equal(nameof(ExternalWidget.Name), Assert.Single(errors).Key);
+    }
+
+    [Fact]
     public void TryValidate_Uses_External_Sync_Validator()
     {
         var serviceProvider = new ServiceCollection()

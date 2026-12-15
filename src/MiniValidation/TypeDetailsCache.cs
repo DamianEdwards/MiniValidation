@@ -4,8 +4,10 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.ComponentModel.DataAnnotations;
 using System.Diagnostics.CodeAnalysis;
+using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Threading;
 
 namespace MiniValidation;
 
@@ -13,29 +15,68 @@ internal class TypeDetailsCache
 {
     private static readonly MemberDetails[] _emptyMemberDetails = Array.Empty<MemberDetails>();
     private static readonly TypeDetails _emptyDetails = new(_emptyMemberDetails, Array.Empty<ValidationAttribute>(), false, false, _emptyMemberDetails);
-    private readonly ConcurrentDictionary<Type, TypeDetails> _cache = new();
+    private static long _refreshVersion;
+    private readonly MiniValidationOptions? _options;
+    private readonly ConcurrentDictionary<Type, bool> _suppressedChildren = new();
+    private CacheState _state = new(0);
 
-    public TypeDetailsCache()
-    {
-        // A refresh can change whether cached parent types need to visit their children.
-        TypeDescriptor.Refreshed += _ => _cache.Clear();
-    }
+    static TypeDetailsCache() =>
+        TypeDescriptor.Refreshed += _ => Interlocked.Increment(ref _refreshVersion);
+
+    internal static TypeDetailsCache Default { get; } = new();
+
+    public TypeDetailsCache(MiniValidationOptions? options = null) => _options = options;
+
+    public bool HasCustomRules => _options is not null;
+
+    public bool SuppressesChildValidation(Type type) =>
+        _suppressedChildren.GetOrAdd(type, static (type, options) =>
+            IsNonValidatableType(type)
+            || typeof(Uri).IsAssignableFrom(type)
+            || type == typeof(CancellationToken)
+            || typeof(Stream).IsAssignableFrom(type)
+            || IsFormContract(type)
+            || Array.Exists(type.GetInterfaces(), IsFormContract)
+            || options?.SuppressesChildValidation(type) == true, _options);
+
+    private static bool IsFormContract(Type type) => type.IsInterface && type.FullName is
+        "Microsoft.AspNetCore.Http.IFormFile"
+        or "Microsoft.AspNetCore.Http.IFormCollection"
+        or "Microsoft.AspNetCore.Http.IFormFileCollection";
 
     public TypeDetails Get(Type type)
     {
-        TypeDetails details;
-        while (!_cache.TryGetValue(type, out details))
+        CacheState state;
+        while (true)
         {
-            Visit(type, new Dictionary<Type, (bool HasAttributes, bool HasAsyncAttributes)>());
+            state = Volatile.Read(ref _state);
+            var version = Volatile.Read(ref _refreshVersion);
+            if (state.Version == version)
+            {
+                break;
+            }
+
+            var replacement = new CacheState(version);
+            if (Interlocked.CompareExchange(ref _state, replacement, state) == state)
+            {
+                state = replacement;
+                break;
+            }
+        }
+
+        if (!state.Details.TryGetValue(type, out var details))
+        {
+            Visit(type, new Dictionary<Type, (bool HasAttributes, bool HasAsyncAttributes)>(), state.Details);
+            details = state.Details[type];
         }
 
         return details;
     }
 
     // Returns whether validating an object of the specified type (or its descendants) requires async validation.
-    private bool Visit(Type type, Dictionary<Type, (bool HasAttributes, bool HasAsyncAttributes)> visited)
+    private bool Visit(Type type, Dictionary<Type, (bool HasAttributes, bool HasAsyncAttributes)> visited, ConcurrentDictionary<Type, TypeDetails> cache)
     {
-        if (_cache.TryGetValue(type, out var cached))
+        if (cache.TryGetValue(type, out var cached))
         {
             return cached.RequiresAsync;
         }
@@ -47,7 +88,7 @@ internal class TypeDetailsCache
 
         if (IsNonValidatableType(type))
         {
-            _cache[type] = _emptyDetails;
+            cache[type] = _emptyDetails;
             return false;
         }
 
@@ -55,7 +96,7 @@ internal class TypeDetailsCache
         var hasAsyncTypeAttributes = HasAsyncValidationAttributes(typeAttributes);
         if (DoNotRecurseIntoMembersOf(type))
         {
-            _cache[type] = typeAttributes.Length == 0 ? _emptyDetails : new(_emptyMemberDetails, typeAttributes, hasAsyncTypeAttributes, hasAsyncTypeAttributes, _emptyMemberDetails);
+            cache[type] = typeAttributes.Length == 0 ? _emptyDetails : new(_emptyMemberDetails, typeAttributes, hasAsyncTypeAttributes, hasAsyncTypeAttributes, _emptyMemberDetails);
             return hasAsyncTypeAttributes;
         }
 
@@ -131,13 +172,13 @@ internal class TypeDetailsCache
             }
         }
 
-        _cache[type] = new(membersToValidate?.ToArray() ?? _emptyMemberDetails, typeAttributes, hasAsyncTypeAttributes, requiresAsync,
+        cache[type] = new(membersToValidate?.ToArray() ?? _emptyMemberDetails, typeAttributes, hasAsyncTypeAttributes, requiresAsync,
             externalCandidates?.ToArray() ?? _emptyMemberDetails);
         return requiresAsync;
 
         bool HasCachedValidation(Type? candidateType) =>
             candidateType is not null
-            && (_cache.TryGetValue(candidateType, out var details)
+            && (cache.TryGetValue(candidateType, out var details)
                 ? details.Members.Length > 0 || details.HasValidationAttributes
                 : visited.TryGetValue(candidateType, out var candidate) && candidate.HasAttributes);
 
@@ -150,8 +191,10 @@ internal class TypeDetailsCache
         {
             validationAttributes ??= Array.Empty<ValidationAttribute>();
             var hasValidationOnMember = validationAttributes.Length > 0;
+            var childRequiresAsync = false;
             requiresAsync |= HasAsyncValidationAttributes(validationAttributes);
 
+            skipRecursion |= SuppressesChildValidation(memberType);
             if (skipRecursion)
             {
                 if (hasValidationOnMember)
@@ -162,11 +205,16 @@ internal class TypeDetailsCache
                 return;
             }
 
-            var memberTypeIsNonValidatable = IsNonValidatableType(memberType);
             var enumerableType = GetEnumerableType(memberType);
+            if (enumerableType is not null && SuppressesChildValidation(enumerableType))
+            {
+                enumerableType = null;
+            }
+
             if (enumerableType != null)
             {
-                requiresAsync |= Visit(enumerableType, visited);
+                childRequiresAsync |= Visit(enumerableType, visited, cache);
+                requiresAsync |= childRequiresAsync;
             }
 
             // Defer fully checking members that are of the same type we're currently building the cache for.
@@ -178,26 +226,25 @@ internal class TypeDetailsCache
                 return;
             }
 
-            requiresAsync |= Visit(memberType, visited);
+            childRequiresAsync |= Visit(memberType, visited, cache);
+            requiresAsync |= childRequiresAsync;
             var memberTypeHasValidation = HasCachedValidation(memberType);
-            var memberTypeSupportsPolymorphism = !memberTypeIsNonValidatable && !memberType.IsSealed;
             // Keep otherwise-pruned sealed containers when a runtime element type can add validation.
             var validateEnumerableDirectly = enumerableType is not null
                 && (HasCachedValidation(enumerableType)
                     || (memberType.IsArray && IsValidatableObject(enumerableType))
                     || (memberType.IsSealed && !memberTypeHasValidation && !IsValidatableObject(memberType)
-                        && !enumerableType.IsSealed && !IsNonValidatableType(enumerableType)));
-            var recurse = !memberTypeIsNonValidatable
-                && (validateEnumerableDirectly || memberTypeHasValidation
+                        && !enumerableType.IsSealed));
+            var recurse = validateEnumerableDirectly || memberTypeHasValidation
                 || IsValidatableObject(memberType)
-                || memberTypeSupportsPolymorphism);
+                || !memberType.IsSealed;
 
             if (recurse || hasValidationOnMember)
             {
                 hasValidatableMembers = true;
                 AddMember(recurse, validateEnumerableDirectly ? enumerableType : null);
             }
-            else if (!memberTypeIsNonValidatable)
+            else
             {
                 // Retain pruned members for provider-based discovery without compiling unused getters.
                 Func<object, object?> getter = member is PropertyInfo property
@@ -213,10 +260,18 @@ internal class TypeDetailsCache
                     ? PropertyHelper.MakeNullSafeFastPropertyGetter(property)
                     : PropertyHelper.MakeNullSafeFastFieldGetter((FieldInfo)member);
                 membersToValidate ??= new List<MemberDetails>();
-                membersToValidate.Add(new(member.Name, displayAttribute, memberType, getter, validationAttributes, recurse, skipRecursion, enumerableType));
+                membersToValidate.Add(new(member.Name, displayAttribute, memberType, getter, validationAttributes, recurse, skipRecursion, enumerableType, childRequiresAsync));
                 hasValidatableMembers |= hasValidationOnMember;
             }
         }
+    }
+
+    private sealed class CacheState
+    {
+        public CacheState(long version) => Version = version;
+
+        public long Version { get; }
+        public ConcurrentDictionary<Type, TypeDetails> Details { get; } = new();
     }
 
     private static bool IsValidatableObject(Type type) =>
@@ -532,7 +587,7 @@ internal readonly record struct TypeDetails(MemberDetails[] Members, ValidationA
     public bool HasValidationAttributes => ValidationAttributes.Length > 0;
 }
 
-internal record MemberDetails(string Name, DisplayAttribute? DisplayAttribute, Type Type, Func<object, object?> MemberGetter, ValidationAttribute[] ValidationAttributes, bool Recurse, bool SkipRecursion, Type? EnumerableType)
+internal record MemberDetails(string Name, DisplayAttribute? DisplayAttribute, Type Type, Func<object, object?> MemberGetter, ValidationAttribute[] ValidationAttributes, bool Recurse, bool SkipRecursion, Type? EnumerableType, bool ChildRequiresAsync = false)
 {
     public object? GetValue(object target) => MemberGetter(target);
 
