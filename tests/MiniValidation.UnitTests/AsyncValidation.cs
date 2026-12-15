@@ -42,6 +42,27 @@ public class AsyncValidation
         Assert.Single(Assert.Single(errors).Value);
     }
 
+    [Fact]
+    public async Task TryValidateAsync_Throws_When_CancellationToken_Is_Canceled()
+    {
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await MiniValidator.TryValidateAsync(new TestClassLevelAsyncValidatableOnlyType(), cts.Token));
+    }
+
+    [Fact]
+    public async Task TryValidateAsync_Passes_CancellationToken_To_AsyncValidatableObject()
+    {
+        using var cts = new CancellationTokenSource();
+        var thingToValidate = new TestCancellationObservingType();
+
+        await MiniValidator.TryValidateAsync(thingToValidate, cts.Token);
+
+        Assert.Equal(cts.Token, thingToValidate.ObservedToken);
+    }
+
 #if NET11_0_OR_GREATER
     [Fact]
     public async Task TryValidateAsync_Invalid_When_AsyncValidationAttribute_Is_Invalid()

@@ -70,7 +70,7 @@ class Widget : IValidatableObject
 
 ### Async validation
 
-Objects that implement `IAsyncValidatableObject` (and, on .NET 11+, properties decorated with attributes derived from `AsyncValidationAttribute`) require async validation. Validate them with `TryValidateAsync`:
+Objects that implement `IAsyncValidatableObject` (and, on .NET 11+, properties decorated with attributes derived from `AsyncValidationAttribute`) require async validation. Validate them with `TryValidateAsync`, which optionally accepts a `CancellationToken` that is passed to async validators:
 
 ```csharp
 var widget = new Widget { Name = "Shinerizer" };

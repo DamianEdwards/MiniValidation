@@ -247,6 +247,21 @@ class TestTypeWithCustomMessageAttribute
     public string? Value { get; set; }
 }
 
+class TestCancellationObservingType : IAsyncValidatableObject
+{
+    public CancellationToken ObservedToken { get; private set; }
+
+    public async IAsyncEnumerable<ValidationResult> ValidateAsync(ValidationContext validationContext, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        ObservedToken = cancellationToken;
+        await Task.Yield();
+        yield break;
+    }
+
+    public IEnumerable<ValidationResult> Validate(ValidationContext validationContext) =>
+        throw new NotSupportedException("Synchronous validation should not be called when async validation is available.");
+}
+
 #if NET11_0_OR_GREATER
 class TestAsyncAttribute : AsyncValidationAttribute
 {
