@@ -3,6 +3,55 @@ namespace MiniValidation.UnitTests;
 public class AsyncValidation
 {
     [Fact]
+    public async Task Suppressed_Async_Children_Do_Not_Require_Async_Validation()
+    {
+        var model = new ModelWithAsyncChild();
+        var options = new MiniValidationOptions { SuppressChildValidationTypes = new[] { typeof(SuppressedAsyncChild) } };
+
+        Assert.True(MiniValidator.TryValidate(model, out var errors, options));
+        Assert.Empty(errors);
+        Assert.Throws<ArgumentException>("target", () => MiniValidator.TryValidate(model.Child, out _, options));
+
+        var (isValid, asyncErrors) = await MiniValidator.TryValidateAsync(model, null, recurse: true, default, options);
+        Assert.True(isValid);
+        Assert.Empty(asyncErrors);
+
+        model.Child = new TestAsyncValidatableChildType();
+        Assert.Throws<InvalidOperationException>(() => MiniValidator.TryValidate(model, out _, options));
+    }
+
+    private sealed class ModelWithAsyncChild
+    {
+        public TestAsyncValidatableChildType Child { get; set; } = new SuppressedAsyncChild();
+    }
+
+    private sealed class SuppressedAsyncChild : TestAsyncValidatableChildType { }
+
+    [Fact]
+    public void Built_In_Runtime_Suppression_Skips_A_Declared_Async_Child()
+    {
+        var model = new ModelWithAsyncChild { Child = new AsyncFormFile() };
+
+        Assert.True(MiniValidator.TryValidate(model, out var errors));
+        Assert.Empty(errors);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Built_In_Runtime_Suppression_Does_Not_Clear_A_Separate_Declared_Async_Requirement(bool useCollection)
+    {
+        TestAsyncValidatableChildType child = new AsyncFormFile();
+        object model = useCollection
+            ? new { Child = child, Other = Array.Empty<TestAsyncValidatableChildType>() }
+            : new { Child = child, Other = (TestAsyncValidatableChildType?)null };
+
+        Assert.Throws<ArgumentException>("target", () => MiniValidator.TryValidate(model, out _));
+    }
+
+    private sealed class AsyncFormFile : TestAsyncValidatableChildType, Microsoft.AspNetCore.Http.IFormFile { }
+
+    [Fact]
     public void TryValidate_Throws_For_AsyncValidatableObject_Without_AllowAsync_Even_When_It_Would_Complete_Synchronously()
     {
         var thingToValidate = new TestValidatableType

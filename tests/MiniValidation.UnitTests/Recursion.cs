@@ -5,6 +5,111 @@ namespace MiniValidation.UnitTests;
 public class Recursion
 {
     [Fact]
+    public void Declared_Suppression_Skips_Getter_But_Preserves_Member_Validation()
+    {
+        Type[] types = { typeof(TestChildType) };
+        var options = new MiniValidationOptions { SuppressChildValidationTypes = types };
+        types[0] = typeof(string);
+        var model = new ModelWithSuppressedGetter();
+
+        Assert.False(MiniValidator.TryValidate(model, out var errors, options));
+        Assert.Equal(nameof(ModelWithSuppressedGetter.RequiredChild), Assert.Single(errors).Key);
+        Assert.Throws<InvalidOperationException>(() => MiniValidator.TryValidate(model, out _));
+    }
+
+    [Fact]
+    public void Suppression_Is_Isolated_By_Policy_And_Does_Not_Apply_To_The_Root()
+    {
+        var model = new ModelWithChild();
+        var options = new MiniValidationOptions { SuppressChildValidationTypes = new[] { typeof(TestChildType) } };
+
+        Assert.True(MiniValidator.RequiresValidation(typeof(ModelWithChild)));
+        Assert.False(MiniValidator.RequiresValidation(typeof(ModelWithChild), recurse: true, options));
+        Assert.True(MiniValidator.TryValidate(model, out var errors, options));
+        Assert.Empty(errors);
+
+        Assert.False(MiniValidator.TryValidate(model, out errors));
+        Assert.Equal("Child.RequiredCategory", Assert.Single(errors).Key);
+        Assert.False(MiniValidator.TryValidate(model.Child, out errors, options));
+        Assert.Equal("RequiredCategory", Assert.Single(errors).Key);
+    }
+
+    [Fact]
+    public void Runtime_Suppression_Skips_Collection_Items_Without_Shifting_Error_Indexes()
+    {
+        var options = new MiniValidationOptions { SuppressChildValidationTypes = new[] { typeof(ISuppressedChild) } };
+        TestChildType[] children = { new SuppressedChild(), new() { RequiredCategory = null } };
+
+        Assert.False(MiniValidator.TryValidate(children, out var errors, options));
+        Assert.Equal("[1].RequiredCategory", Assert.Single(errors).Key);
+    }
+
+    [Fact]
+    public void Framework_Child_Suppression_Skips_Declared_And_Runtime_Matches()
+    {
+        Assert.True(MiniValidator.TryValidate(new ModelWithFrameworkChildren(), out var errors));
+        Assert.Empty(errors);
+    }
+
+    [Fact]
+    public void TypeDescriptor_Refresh_Invalidates_Options_Metadata_Including_Parents()
+    {
+        var options = new MiniValidationOptions { SuppressChildValidationTypes = new[] { typeof(Uri) } };
+        var model = new ModelWithRuntimeMetadata();
+
+        Assert.True(MiniValidator.TryValidate(model, out _, options));
+        typeof(ChildWithRuntimeMetadata).AttachAttribute(nameof(ChildWithRuntimeMetadata.Value), _ => new RequiredAttribute());
+
+        Assert.False(MiniValidator.TryValidate(model, out var errors, options));
+        Assert.Equal("Child.Value", Assert.Single(errors).Key);
+    }
+
+    private sealed class ModelWithSuppressedGetter
+    {
+        public TestChildType Child => throw new InvalidOperationException();
+
+        [Required]
+        public TestChildType? RequiredChild => null;
+    }
+
+    private sealed class ModelWithChild
+    {
+        public TestChildType Child { get; } = new() { RequiredCategory = null };
+    }
+
+    private sealed class ModelWithRuntimeMetadata
+    {
+        public ChildWithRuntimeMetadata Child { get; } = new();
+    }
+
+    private sealed class ChildWithRuntimeMetadata
+    {
+        public string? Value { get; set; }
+    }
+
+    private interface ISuppressedChild { }
+
+    private sealed class SuppressedChild : TestChildType, ISuppressedChild
+    {
+        [Required]
+        public string? AnotherRequiredProperty => null;
+    }
+
+    private sealed class ModelWithFrameworkChildren
+    {
+        public Uri Address => throw new InvalidOperationException();
+        public Stream Stream => throw new InvalidOperationException();
+        public CancellationToken Token => throw new InvalidOperationException();
+        public object FormFile { get; } = new FakeFormFile();
+    }
+
+    private sealed class FakeFormFile : Microsoft.AspNetCore.Http.IFormFile
+    {
+        [Required]
+        public string? Name => throw new InvalidOperationException();
+    }
+
+    [Fact]
     public void Recurses_When_Top_Level_Is_Invalid()
     {
         var thingToValidate = new TestType { RequiredName = null, Child = new TestChildType { RequiredCategory = null, MinLengthFive = "123" } };
