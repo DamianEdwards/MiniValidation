@@ -1,4 +1,5 @@
-﻿using Microsoft.Extensions.DependencyInjection;
+﻿using System.ComponentModel;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace MiniValidation.UnitTests;
 
@@ -107,6 +108,112 @@ public class Recursion
     {
         [Required]
         public string? Name => throw new InvalidOperationException();
+    }
+
+    [Fact]
+    public void Refreshing_A_Child_Type_Updates_The_Cached_Parent()
+    {
+        var target = new RefreshableParent();
+        Assert.True(MiniValidator.TryValidate(target, out _));
+
+        var provider = TypeDescriptor.AddAttributes(typeof(RefreshableChild), new AlwaysInvalidTypeAttribute());
+        try
+        {
+            Assert.False(MiniValidator.TryValidate(target, out var errors));
+            Assert.Equal(nameof(RefreshableParent.Child), Assert.Single(errors).Key);
+        }
+        finally
+        {
+            TypeDescriptor.RemoveProvider(provider, typeof(RefreshableChild));
+            TypeDescriptor.Refresh(typeof(RefreshableChild));
+        }
+
+        Assert.True(MiniValidator.TryValidate(target, out _));
+    }
+
+    private sealed class RefreshableParent
+    {
+        public RefreshableChild Child { get; } = new();
+    }
+
+    private sealed class RefreshableChild { }
+
+    [Fact]
+    public void Type_Attribute_Errors_Are_Reported_For_Polymorphic_Collection_Items()
+    {
+        var target = new PolymorphicCollections
+        {
+            Array = new object[] { new TypeAttributeOnlyModel() },
+            DecoratedItems = new() { new TypeAttributeOnlyModel() }
+        };
+
+        Assert.False(MiniValidator.TryValidate(target, out var errors));
+        Assert.Equal(3, errors.Count);
+        Assert.Contains("Array[0]", errors.Keys);
+        Assert.Contains("DecoratedItems", errors.Keys);
+        Assert.Contains("DecoratedItems[0]", errors.Keys);
+    }
+
+    private sealed class PolymorphicCollections
+    {
+        public object[]? Array { get; init; }
+        public DecoratedPolymorphicCollection? DecoratedItems { get; init; }
+    }
+
+    [AlwaysInvalidType]
+    private sealed class DecoratedPolymorphicCollection : List<object> { }
+
+    [Fact]
+    public void Type_Attribute_Errors_Are_Reported_On_Children_And_Collection_Items()
+    {
+        var target = new TypeAttributeGraph
+        {
+            Child = new(),
+            PolymorphicChild = new TypeAttributeOnlyModel(),
+            Items = new[] { new TypeAttributeOnlyModel() },
+            DecoratedItems = new() { new() },
+            Skipped = new()
+        };
+
+        Assert.False(MiniValidator.TryValidate(target, out var errors));
+        Assert.Equal(5, errors.Count);
+        Assert.Contains("Child", errors.Keys);
+        Assert.Contains("PolymorphicChild", errors.Keys);
+        Assert.Contains("Items[0]", errors.Keys);
+        Assert.Contains("DecoratedItems", errors.Keys);
+        Assert.Contains("DecoratedItems[0]", errors.Keys);
+        Assert.True(MiniValidator.TryValidate(target, recurse: false, out errors));
+        Assert.Empty(errors);
+    }
+
+    [Fact]
+    public void Type_Attributes_Still_Run_On_Same_Type_Children_Of_Invalid_Objects()
+    {
+        var target = new TypeAttributeNode { Child = new() };
+
+        Assert.False(MiniValidator.TryValidate(target, out var errors));
+        Assert.Equal(2, errors.Count);
+        Assert.Contains("", errors.Keys);
+        Assert.Contains("Child", errors.Keys);
+    }
+
+    private sealed class TypeAttributeGraph
+    {
+        public TypeAttributeOnlyModel? Child { get; init; }
+        public object? PolymorphicChild { get; init; }
+        public TypeAttributeOnlyModel[]? Items { get; init; }
+        public DecoratedCollection? DecoratedItems { get; init; }
+        [SkipRecursion]
+        public TypeAttributeOnlyModel? Skipped { get; init; }
+    }
+
+    [AlwaysInvalidType]
+    private sealed class DecoratedCollection : List<TypeAttributeOnlyModel> { }
+
+    [AlwaysInvalidType]
+    private sealed class TypeAttributeNode
+    {
+        public TypeAttributeNode? Child { get; init; }
     }
 
     [Fact]

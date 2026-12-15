@@ -1,3 +1,7 @@
+#if NET11_0_OR_GREATER
+using Microsoft.Extensions.DependencyInjection;
+#endif
+
 namespace MiniValidation.UnitTests;
 
 public class AsyncValidation
@@ -5,7 +9,7 @@ public class AsyncValidation
     [Fact]
     public async Task Suppressed_Async_Children_Do_Not_Require_Async_Validation()
     {
-        var model = new ModelWithAsyncChild();
+        var model = new ModelWithSuppressibleAsyncChild();
         var options = new MiniValidationOptions { SuppressChildValidationTypes = new[] { typeof(SuppressedAsyncChild) } };
 
         Assert.True(MiniValidator.TryValidate(model, out var errors, options));
@@ -20,7 +24,7 @@ public class AsyncValidation
         Assert.Throws<InvalidOperationException>(() => MiniValidator.TryValidate(model, out _, options));
     }
 
-    private sealed class ModelWithAsyncChild
+    private sealed class ModelWithSuppressibleAsyncChild
     {
         public TestAsyncValidatableChildType Child { get; set; } = new SuppressedAsyncChild();
     }
@@ -30,7 +34,7 @@ public class AsyncValidation
     [Fact]
     public void Built_In_Runtime_Suppression_Skips_A_Declared_Async_Child()
     {
-        var model = new ModelWithAsyncChild { Child = new AsyncFormFile() };
+        var model = new ModelWithSuppressibleAsyncChild { Child = new AsyncFormFile() };
 
         Assert.True(MiniValidator.TryValidate(model, out var errors));
         Assert.Empty(errors);
@@ -114,6 +118,75 @@ public class AsyncValidation
 
 #if NET11_0_OR_GREATER
     [Fact]
+    public void Shallow_Validation_Does_Not_Require_Async_For_A_Child_Type_Attribute()
+    {
+        var target = new ModelWithAsyncChild();
+
+        Assert.False(MiniValidator.TryValidate(target, recurse: false, out var errors));
+        Assert.Equal("", Assert.Single(errors).Key);
+        Assert.Throws<ArgumentException>("target", () => MiniValidator.TryValidate(target, out _));
+    }
+
+    [AlwaysInvalidType]
+    private sealed class ModelWithAsyncChild
+    {
+        public AsyncTypeAttributeModel Child { get; } = new();
+    }
+
+    [Fact]
+    public async Task Async_Type_Attribute_Requires_Async_And_Reports_An_Object_Error()
+    {
+        var target = new AsyncTypeAttributeModel();
+
+        Assert.Throws<ArgumentException>("target", () => MiniValidator.TryValidate(target, out _));
+        var (isValid, errors) = await MiniValidator.TryValidateAsync(target);
+
+        Assert.False(isValid);
+        Assert.Equal("", Assert.Single(errors).Key);
+        Assert.False(MiniValidator.TryValidate(target, recurse: false, allowAsync: true, out errors));
+        Assert.Equal("", Assert.Single(errors).Key);
+    }
+
+    [Fact]
+    public async Task Async_Type_Attribute_Observes_Cancellation_During_Validation()
+    {
+        using var cts = new CancellationTokenSource();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var target = new AsyncTypeAttributeModel { Started = started };
+
+        var validation = MiniValidator.TryValidateAsync(target, cts.Token).AsTask();
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => validation.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    [AsyncModelValidation]
+    private sealed class AsyncTypeAttributeModel
+    {
+        public TaskCompletionSource? Started { get; init; }
+    }
+
+    [AttributeUsage(AttributeTargets.Class)]
+    private sealed class AsyncModelValidationAttribute : AsyncValidationAttribute
+    {
+        protected override ValidationResult? IsValid(object? value, ValidationContext validationContext) =>
+            throw new NotSupportedException("Use async validation instead.");
+
+        protected override async Task<ValidationResult?> IsValidAsync(object? value, ValidationContext validationContext, CancellationToken cancellationToken)
+        {
+            await Task.Yield();
+            if (Assert.IsType<AsyncTypeAttributeModel>(value).Started is { } started)
+            {
+                started.SetResult();
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+            }
+
+            return new ValidationResult("Invalid object.");
+        }
+    }
+
+    [Fact]
     public async Task AsyncValidationAttribute_On_Field_Requires_Async_And_Reports_Field_Error()
     {
         var thingToValidate = new TestTypeWithAsyncField();
@@ -129,6 +202,33 @@ public class AsyncValidation
     {
         [TestAsync]
         public string Name = "disallowed";
+    }
+
+    [Fact]
+    public async Task TryValidateAsync_Aggregates_Async_Field_And_Registered_Validator_Errors()
+    {
+        using var serviceProvider = new ServiceCollection()
+            .AddSingleton<IAsyncValidate<TestTypeWithAsyncField>, ExternalAsyncFieldValidator>()
+            .BuildServiceProvider();
+        var target = new TestTypeWithAsyncField();
+
+        Assert.Throws<ArgumentException>("target", () => MiniValidator.TryValidate(target, serviceProvider, out _));
+        var (isValid, errors) = await MiniValidator.TryValidateAsync(target, serviceProvider);
+
+        Assert.False(isValid);
+        var error = Assert.Single(errors);
+        Assert.Equal(nameof(target.Name), error.Key);
+        Assert.Equal(2, error.Value.Length);
+        Assert.Contains("Name was rejected by the registered validator.", error.Value);
+    }
+
+    private sealed class ExternalAsyncFieldValidator : IAsyncValidate<TestTypeWithAsyncField>
+    {
+        public async Task<IEnumerable<ValidationResult>> ValidateAsync(TestTypeWithAsyncField target, ValidationContext validationContext)
+        {
+            await Task.Yield();
+            return new[] { new ValidationResult("Name was rejected by the registered validator.", new[] { nameof(target.Name) }) };
+        }
     }
 
     [Fact]
