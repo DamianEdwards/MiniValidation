@@ -1,5 +1,5 @@
 # MiniValidation
-A minimalistic validation library built atop the existing features in .NET's `System.ComponentModel.DataAnnotations` namespace. Adds support for single-line validation calls and recursion with cycle detection.
+A minimalistic validation library built atop the existing features in .NET's `System.ComponentModel.DataAnnotations` namespace. Adds support for single-line validation calls for public properties and fields, plus recursion with cycle detection.
 
 Supports .NET 10 and later.
 
@@ -35,7 +35,7 @@ class Widget
 }
 ```
 
-MiniValidation also applies the default `[Required]` validation to non-nullable reference properties declared with C#'s `required` modifier. The modifier alone does not add validation to nullable properties or value types, and an explicit `[Required]` (including derived attributes) takes precedence.
+MiniValidation also applies the default `[Required]` validation to non-nullable reference properties and fields declared with C#'s `required` modifier. The modifier alone does not add validation to nullable members or value types, and an explicit `[Required]` (including derived attributes) takes precedence.
 
 ### Use services from validators
 
@@ -103,9 +103,11 @@ class WidgetValidator : IValidate<Widget>
 }
 ```
 
+Register validators for the runtime type of the object being validated. Their errors are combined with attribute and self-validation errors. When recursion is enabled, registered validators also run for objects reached through public properties and fields, including collections and their elements. `[SkipRecursion]` prevents validation of the descendant, not validation of attributes on the member itself.
+
 ### Async validation
 
-Objects that implement `IAsyncValidatableObject` (and, on .NET 11+, properties decorated with attributes derived from `AsyncValidationAttribute`) require async validation. Validate them with `TryValidateAsync`, which optionally accepts a `CancellationToken` that is passed to those objects and attributes:
+Objects that implement `IAsyncValidatableObject` (and, on .NET 11+, properties or fields decorated with attributes derived from `AsyncValidationAttribute`) require async validation. Validate them with `TryValidateAsync`, which optionally accepts a `CancellationToken` that is passed to those objects and attributes:
 
 ```csharp
 var widget = new Widget { Name = "Shinerizer" };
@@ -140,7 +142,7 @@ Calling `TryValidate` on an object graph that requires async validation throws u
 
 .NET 11 adds `System.ComponentModel.DataAnnotations.IAsyncValidatableObject`. Starting with v0.11, MiniValidation aligns with it:
 
-- **.NET 11+**: MiniValidation no longer defines its own `IAsyncValidatableObject` and uses the interface from `System.ComponentModel.DataAnnotations`. `AsyncValidationAttribute`s on properties are also supported.
+- **.NET 11+**: MiniValidation no longer defines its own `IAsyncValidatableObject` and uses the interface from `System.ComponentModel.DataAnnotations`. `AsyncValidationAttribute`s on properties and fields are also supported.
 - **.NET 10**: `MiniValidation.IAsyncValidatableObject` has the same shape as the .NET 11 interface.
 
 This is a breaking change for types implementing the previous MiniValidation interface. To migrate:

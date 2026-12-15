@@ -51,6 +51,60 @@ public class TryValidate
     }
 
     [Fact]
+    public void RequiredValidator_Invalid_When_Field_Null()
+    {
+        var thingToValidate = new TestTypeWithFields { RequiredField = null };
+
+        var result = MiniValidator.TryValidate(thingToValidate, out var errors);
+
+        Assert.False(result);
+        var entry = Assert.Single(errors);
+        Assert.Equal(nameof(TestTypeWithFields.RequiredField), entry.Key);
+    }
+
+    [Fact]
+    public void RequiredValidator_Invalid_When_Only_Field_Is_Self_Referencing()
+    {
+        var thingToValidate = new TestTypeWithRequiredSelfField();
+
+        var result = MiniValidator.TryValidate(thingToValidate, out var errors);
+
+        Assert.False(result);
+        Assert.Equal(nameof(TestTypeWithRequiredSelfField.Next), Assert.Single(errors).Key);
+    }
+
+    [Fact]
+    public void TryValidate_Ignores_Write_Only_Property()
+    {
+        var result = MiniValidator.TryValidate(new TestTypeWithWriteOnlyProperty(), out var errors);
+
+        Assert.False(result);
+        Assert.Equal(nameof(TestTypeWithWriteOnlyProperty.Name), Assert.Single(errors).Key);
+    }
+
+    [Fact]
+    public void TryValidate_Ignores_Pointer_Field()
+    {
+        var result = MiniValidator.TryValidate(new TestTypeWithPointerField(), out var errors);
+
+        Assert.False(result);
+        Assert.Equal(nameof(TestTypeWithPointerField.Name), Assert.Single(errors).Key);
+    }
+
+    [Fact]
+    public void Validator_DisplayAttribute_Name_Used_In_Error_Message_For_Field()
+    {
+        var thingToValidate = new TestTypeWithFields { RequiredFieldWithDisplay = null };
+
+        var result = MiniValidator.TryValidate(thingToValidate, out var errors);
+
+        Assert.False(result);
+        var entry = Assert.Single(errors);
+        var error = Assert.Single(entry.Value);
+        Assert.Contains("Required field", error);
+    }
+
+    [Fact]
     public void NonRequiredValidator_Invalid_When_Invalid()
     {
         var thingToValidate = new TestType { TenOrMore = 5 };
@@ -231,6 +285,40 @@ public class TryValidate
 
         Assert.False(result);
         Assert.Single(errors);
+    }
+
+    [Fact]
+    public void ReadonlyStructWithFields_Invalid_When_Invalid()
+    {
+        var thingToValidate = new TestReadonlyStructWithFields(requiredField: null, tenOrMoreField: 5);
+
+        var result = MiniValidator.TryValidate(thingToValidate, out var errors);
+
+        Assert.False(result);
+        Assert.Equal(2, errors.Count);
+        Assert.Contains(nameof(TestReadonlyStructWithFields.RequiredField), errors.Keys);
+        Assert.Contains(nameof(TestReadonlyStructWithFields.TenOrMoreField), errors.Keys);
+    }
+
+    [Fact]
+    public void RequiresValidation_True_When_Field_Has_ValidationAttribute()
+    {
+        var result = MiniValidator.RequiresValidation(typeof(TestTypeWithFields), recurse: false);
+
+        Assert.True(result);
+    }
+
+    [Fact]
+    public void Duplicate_Member_Names_Aggregate_Field_And_Property_Errors()
+    {
+        var thingToValidate = new TestTypeWithHiddenRequiredField();
+
+        var result = MiniValidator.TryValidate(thingToValidate, out var errors);
+
+        Assert.False(result);
+        var entry = Assert.Single(errors);
+        Assert.Equal(nameof(TestTypeWithHiddenRequiredField.Name), entry.Key);
+        Assert.Equal(2, entry.Value.Length);
     }
 
     [Fact]
@@ -557,6 +645,58 @@ public class TryValidate
         public string Id { get; }
 
         public override bool IsValid(object? value) => false;
+    }
+
+    class TestTypeWithRequiredProperty
+    {
+        [Required]
+        public string? Name { get; set; }
+    }
+
+    class TestTypeWithHiddenRequiredField : TestTypeWithRequiredProperty
+    {
+        [Required]
+        public new string? Name = null;
+    }
+
+    class TestTypeWithRequiredSelfField
+    {
+        [Required]
+        public TestTypeWithRequiredSelfField? Next = null;
+    }
+
+    class TestTypeWithWriteOnlyProperty
+    {
+        [Required]
+        public string? Name { get; set; }
+
+        public int Value { set { } }
+    }
+
+    unsafe class TestTypeWithPointerField
+    {
+        [Required]
+        public string? Name { get; set; }
+
+        public int* Pointer = null;
+    }
+
+    [Fact]
+    public void Required_Modifier_On_Field_Only_Validates_NonNullable_Reference_Types()
+    {
+        var thingToValidate = new TestTypeWithRequiredModifierFields { Name = null!, OptionalName = null, Count = 0 };
+
+        var result = MiniValidator.TryValidate(thingToValidate, out var errors);
+
+        Assert.False(result);
+        Assert.Equal(nameof(TestTypeWithRequiredModifierFields.Name), Assert.Single(errors).Key);
+    }
+
+    class TestTypeWithRequiredModifierFields
+    {
+        public required string Name;
+        public required string? OptionalName;
+        public required int Count;
     }
 
     [Fact]

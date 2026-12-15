@@ -65,6 +65,72 @@ public class Recursion
     }
 
     [Fact]
+    public void Invalid_When_Field_Child_Invalid_And_Recurse_Default()
+    {
+        var thingToValidate = new TestTypeWithFields { FieldChild = new TestChildType { RequiredCategory = null, MinLengthFive = "123" } };
+
+        var result = MiniValidator.TryValidate(thingToValidate, out var errors);
+
+        Assert.False(result);
+        Assert.Equal(2, errors.Count);
+        Assert.Collection(errors,
+            entry => Assert.Equal($"{nameof(TestTypeWithFields.FieldChild)}.{nameof(TestChildType.RequiredCategory)}", entry.Key),
+            entry => Assert.Equal($"{nameof(TestTypeWithFields.FieldChild)}.{nameof(TestChildType.MinLengthFive)}", entry.Key)
+        );
+    }
+
+    [Fact]
+    public void Valid_When_Field_Child_Invalid_And_Recurse_False()
+    {
+        var thingToValidate = new TestTypeWithFields { FieldChild = new TestChildType { RequiredCategory = null, MinLengthFive = "123" } };
+
+        var result = MiniValidator.TryValidate(thingToValidate, recurse: false, out var errors);
+
+        Assert.True(result);
+        Assert.Empty(errors);
+    }
+
+    [Fact]
+    public void Valid_When_Field_Child_Invalid_And_Field_Decorated_With_SkipRecursion()
+    {
+        var thingToValidate = new TestTypeWithFields { SkippedFieldChild = new TestChildType { RequiredCategory = null, MinLengthFive = "123" } };
+
+        var result = MiniValidator.TryValidate(thingToValidate, recurse: true, out var errors);
+
+        Assert.True(result);
+        Assert.Empty(errors);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Required_Skipped_Field_Is_Validated_Without_Validating_Its_Child(bool hasChild)
+    {
+        var thingToValidate = new TestTypeWithRequiredSkippedField
+        {
+            Child = hasChild ? new TestValidatableOnlyType { TwentyOrMore = 12 } : null
+        };
+
+        var result = MiniValidator.TryValidate(thingToValidate, out var errors);
+
+        Assert.Equal(hasChild, result);
+        if (hasChild)
+        {
+            Assert.Empty(errors);
+        }
+        else
+        {
+            Assert.Equal(nameof(TestTypeWithRequiredSkippedField.Child), Assert.Single(errors).Key);
+        }
+    }
+
+    private class TestTypeWithRequiredSkippedField
+    {
+        [Required, SkipRecursion]
+        public TestValidatableOnlyType? Child;
+    }
+
+    [Fact]
     public void Invalid_When_Enumerable_Item_Invalid_When_Recurse_Default()
     {
         var thingToValidate = new List<TestType> { new() { Child = new TestChildType { RequiredCategory = null, MinLengthFive = "123" } } };
@@ -189,6 +255,40 @@ public class Recursion
         Assert.Equal(2, errors.Count);
         Assert.Contains($"{nameof(TestType.Children)}[0].{nameof(TestChildType.MinLengthFive)}", errors.Keys);
         Assert.Contains($"{nameof(TestType.Children)}[1].{nameof(TestChildType.RequiredCategory)}", errors.Keys);
+    }
+
+    [Fact]
+    public void All_Errors_In_Descendant_Enumerable_Field_Are_Reported()
+    {
+        var thingToValidate = new TestTypeWithFields();
+        thingToValidate.FieldChildren.Add(new() { MinLengthFive = "123" });
+        thingToValidate.FieldChildren.Add(new() { RequiredCategory = null });
+
+        var result = MiniValidator.TryValidate(thingToValidate, recurse: true, out var errors);
+
+        Assert.False(result);
+        Assert.Equal(2, errors.Count);
+        Assert.Contains($"{nameof(TestTypeWithFields.FieldChildren)}[0].{nameof(TestChildType.MinLengthFive)}", errors.Keys);
+        Assert.Contains($"{nameof(TestTypeWithFields.FieldChildren)}[1].{nameof(TestChildType.RequiredCategory)}", errors.Keys);
+    }
+
+    [Fact]
+    public void Class_Level_Errors_In_Array_Field_Are_Keyed_By_Item()
+    {
+        var thingToValidate = new TestTypeWithValidatableArrayField
+        {
+            Items = new TestClassLevelValidatableOnlyType[] { new(), new() { TwentyOrMore = 12 } }
+        };
+
+        var result = MiniValidator.TryValidate(thingToValidate, out var errors);
+
+        Assert.False(result);
+        Assert.Equal($"{nameof(TestTypeWithValidatableArrayField.Items)}[1]", Assert.Single(errors).Key);
+    }
+
+    private class TestTypeWithValidatableArrayField
+    {
+        public TestClassLevelValidatableOnlyType[] Items = Array.Empty<TestClassLevelValidatableOnlyType>();
     }
 
     [Fact]

@@ -120,6 +120,81 @@ public class ExternalValidators
         Assert.Equal($"{nameof(ExternalCollectionContainer.Children)}.[0].{nameof(SealedExternalChild.Code)}", entry.Key);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TryValidate_Finds_External_Validator_For_Readonly_Field_When_Recursing(bool recurse)
+    {
+        using var serviceProvider = new ServiceCollection()
+            .AddSingleton<IValidate<SealedExternalChild>, SealedExternalChildValidator>()
+            .BuildServiceProvider();
+        var target = new ExternalFieldContainer();
+
+        Assert.False(MiniValidator.RequiresValidation(target.GetType()));
+        Assert.Equal(recurse, MiniValidator.RequiresValidation(target.GetType(), serviceProvider, recurse));
+        Assert.Equal(!recurse, MiniValidator.TryValidate(target, serviceProvider, recurse, out var errors));
+        if (recurse)
+        {
+            Assert.Equal($"{nameof(ExternalFieldContainer.Child)}.{nameof(SealedExternalChild.Code)}", Assert.Single(errors).Key);
+        }
+        else
+        {
+            Assert.Empty(errors);
+        }
+    }
+
+    [Fact]
+    public void TryValidate_Finds_External_Validator_For_Element_Of_Otherwise_Unvalidated_Array_Field()
+    {
+        using var serviceProvider = new ServiceCollection()
+            .AddSingleton<IValidate<SealedExternalChild>, SealedExternalChildValidator>()
+            .BuildServiceProvider();
+        var target = new ExternalArrayFieldContainer();
+
+        Assert.False(MiniValidator.RequiresValidation(target.GetType()));
+        Assert.True(MiniValidator.RequiresValidation(target.GetType(), serviceProvider));
+        Assert.False(MiniValidator.TryValidate(target, serviceProvider, out var errors));
+        Assert.Equal($"{nameof(ExternalArrayFieldContainer.Children)}[1].{nameof(SealedExternalChild.Code)}", Assert.Single(errors).Key);
+    }
+
+    [Fact]
+    public void TryValidate_Aggregates_Required_Field_And_External_Errors_For_Array_And_Element()
+    {
+        using var serviceProvider = new ServiceCollection()
+            .AddSingleton<IValidate<FieldWidget>, FieldWidgetValidator>()
+            .AddSingleton<IValidate<FieldWidget[]>, FieldWidgetValidator>()
+            .BuildServiceProvider();
+        var target = new FieldWidgetContainer
+        {
+            Widgets = new[] { new FieldWidget { Name = null! } }
+        };
+
+        Assert.False(MiniValidator.TryValidate(target, serviceProvider, out var errors));
+        Assert.Equal(2, errors.Count);
+        Assert.Equal("At least two widgets are required.", Assert.Single(errors[nameof(target.Widgets)]));
+        var memberErrors = errors[$"{nameof(target.Widgets)}[0].{nameof(FieldWidget.Name)}"];
+        Assert.Equal(2, memberErrors.Length);
+        Assert.Contains(new RequiredAttribute().FormatErrorMessage(nameof(FieldWidget.Name)), memberErrors);
+        Assert.Contains("Name is not allowed.", memberErrors);
+    }
+
+    [Fact]
+    public void TryValidate_Honors_SkipRecursion_On_Fields_With_And_Without_Required_Validation()
+    {
+        using var serviceProvider = new ServiceCollection()
+            .AddSingleton<IValidate<FieldWidget>, FieldWidgetValidator>()
+            .AddSingleton<IValidate<SealedExternalChild>, SealedExternalChildValidator>()
+            .BuildServiceProvider();
+        var target = new SkippedFieldWidgetContainer { RequiredWidget = new() { Name = null! } };
+
+        Assert.True(MiniValidator.TryValidate(target, serviceProvider, out var errors));
+        Assert.Empty(errors);
+
+        target.RequiredWidget = null!;
+        Assert.False(MiniValidator.TryValidate(target, serviceProvider, out errors));
+        Assert.Equal(nameof(target.RequiredWidget), Assert.Single(errors).Key);
+    }
+
     [Fact]
     public void TryValidate_Throws_When_Async_External_Validator_Is_Registered()
     {
@@ -187,6 +262,21 @@ public class ExternalValidators
 
         Assert.False(MiniValidator.RequiresValidation(typeof(ExternalOnlyTarget), recurse: false));
         Assert.True(MiniValidator.RequiresValidation(typeof(ExternalOnlyTarget), serviceProvider, recurse: false));
+    }
+
+    [Fact]
+    public void TryValidate_Visits_Each_Externally_Validated_Object_In_A_Field_Cycle()
+    {
+        using var serviceProvider = new ServiceCollection()
+            .AddSingleton<IValidate<ExternalOnlyTarget>, ExternalOnlyValidator>()
+            .BuildServiceProvider();
+        var target = new ExternalOnlyTarget { Next = new() };
+        target.Next.Next = target;
+
+        Assert.False(MiniValidator.TryValidate(target, serviceProvider, out var errors));
+        Assert.Equal(2, errors.Count);
+        Assert.Single(errors[""]);
+        Assert.Single(errors[nameof(target.Next)]);
     }
 
     private sealed class SingleServiceProvider : IServiceProvider
@@ -269,6 +359,55 @@ public class ExternalValidators
         public IEnumerable<SealedExternalChild>? Children { get; set; }
     }
 
+    private sealed unsafe class ExternalFieldContainer
+    {
+        public readonly SealedExternalChild Child = new() { Code = "no" };
+
+        public int* Pointer = null;
+
+        public SealedExternalChild WriteOnlyChild { set { } }
+    }
+
+    private sealed class ExternalArrayFieldContainer
+    {
+        public SealedExternalChild[] Children = { new() { Code = "valid" }, new() { Code = "no" } };
+    }
+
+    private sealed class FieldWidget
+    {
+        public required string Name;
+    }
+
+    private sealed class FieldWidgetContainer
+    {
+        public FieldWidget[] Widgets = Array.Empty<FieldWidget>();
+    }
+
+    private sealed class SkippedFieldWidgetContainer
+    {
+        [SkipRecursion]
+        public SealedExternalChild UnvalidatedChild = new() { Code = "no" };
+
+        [SkipRecursion]
+        public required FieldWidget RequiredWidget;
+    }
+
+    private sealed class FieldWidgetValidator : IValidate<FieldWidget>, IValidate<FieldWidget[]>
+    {
+        public IEnumerable<ValidationResult> Validate(FieldWidget target, ValidationContext validationContext)
+        {
+            yield return new ValidationResult("Name is not allowed.", new[] { nameof(FieldWidget.Name) });
+        }
+
+        public IEnumerable<ValidationResult> Validate(FieldWidget[] target, ValidationContext validationContext)
+        {
+            if (target.Length < 2)
+            {
+                yield return new ValidationResult("At least two widgets are required.");
+            }
+        }
+    }
+
     private sealed class SealedExternalChild
     {
         public string? Code { get; set; }
@@ -347,6 +486,7 @@ public class ExternalValidators
 
     private sealed class ExternalOnlyTarget
     {
+        public ExternalOnlyTarget? Next;
     }
 
     private sealed class ExternalOnlyValidator : IValidate<ExternalOnlyTarget>

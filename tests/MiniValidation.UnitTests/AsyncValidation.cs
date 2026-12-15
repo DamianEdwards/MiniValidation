@@ -1,3 +1,7 @@
+#if NET11_0_OR_GREATER
+using Microsoft.Extensions.DependencyInjection;
+#endif
+
 namespace MiniValidation.UnitTests;
 
 public class AsyncValidation
@@ -64,6 +68,51 @@ public class AsyncValidation
     }
 
 #if NET11_0_OR_GREATER
+    [Fact]
+    public async Task AsyncValidationAttribute_On_Field_Requires_Async_And_Reports_Field_Error()
+    {
+        var thingToValidate = new TestTypeWithAsyncField();
+
+        Assert.Throws<ArgumentException>("target", () => MiniValidator.TryValidate(thingToValidate, out _));
+        var (isValid, errors) = await MiniValidator.TryValidateAsync(thingToValidate);
+
+        Assert.False(isValid);
+        Assert.Equal(nameof(TestTypeWithAsyncField.Name), Assert.Single(errors).Key);
+    }
+
+    private class TestTypeWithAsyncField
+    {
+        [TestAsync]
+        public string Name = "disallowed";
+    }
+
+    [Fact]
+    public async Task TryValidateAsync_Aggregates_Async_Field_And_Registered_Validator_Errors()
+    {
+        using var serviceProvider = new ServiceCollection()
+            .AddSingleton<IAsyncValidate<TestTypeWithAsyncField>, ExternalAsyncFieldValidator>()
+            .BuildServiceProvider();
+        var target = new TestTypeWithAsyncField();
+
+        Assert.Throws<ArgumentException>("target", () => MiniValidator.TryValidate(target, serviceProvider, out _));
+        var (isValid, errors) = await MiniValidator.TryValidateAsync(target, serviceProvider);
+
+        Assert.False(isValid);
+        var error = Assert.Single(errors);
+        Assert.Equal(nameof(target.Name), error.Key);
+        Assert.Equal(2, error.Value.Length);
+        Assert.Contains("Name was rejected by the registered validator.", error.Value);
+    }
+
+    private sealed class ExternalAsyncFieldValidator : IAsyncValidate<TestTypeWithAsyncField>
+    {
+        public async Task<IEnumerable<ValidationResult>> ValidateAsync(TestTypeWithAsyncField target, ValidationContext validationContext)
+        {
+            await Task.Yield();
+            return new[] { new ValidationResult("Name was rejected by the registered validator.", new[] { nameof(target.Name) }) };
+        }
+    }
+
     [Fact]
     public async Task TryValidateAsync_Invalid_When_AsyncValidationAttribute_Is_Invalid()
     {

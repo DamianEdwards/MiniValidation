@@ -13,7 +13,7 @@ using System.Threading.Tasks;
 namespace MiniValidation;
 
 /// <summary>
-/// Contains methods and properties for performing validation operations with <see cref="Validator"/> on objects whos properties
+/// Contains methods for performing validation operations with <see cref="Validator"/> on objects whose public properties or fields
 /// are decorated with <see cref="ValidationAttribute"/>s.
 /// </summary>
 public static class MiniValidator
@@ -52,7 +52,7 @@ public static class MiniValidator
         return typeof(IValidatableObject).IsAssignableFrom(targetType)
             || typeof(IAsyncValidatableObject).IsAssignableFrom(targetType)
             || (recurse && typeof(IEnumerable).IsAssignableFrom(targetType))
-            || _typeDetailsCache.Get(targetType).Properties.Any(p => p.HasValidationAttributes || recurse);
+            || _typeDetailsCache.Get(targetType).Members.Any(m => m.HasValidationAttributes || recurse);
     }
 
     /// <summary>
@@ -394,69 +394,76 @@ public static class MiniValidator
         // Add current target to tracking dictionary in null (validating) state
         validatedObjects.Add(target, null);
 
-        var (typeProperties, _) = _typeDetailsCache.Get(targetType);
+        var (typeMembers, _, externalCandidates) = _typeDetailsCache.Get(targetType);
 
         var isValid = true;
-        var propertiesToRecurse = recurse ? new Dictionary<PropertyDetails, object>() : null;
+        var membersToRecurse = recurse ? new Dictionary<MemberDetails, object>() : null;
         var validationContext = new ValidationContext(target, serviceProvider: serviceProvider, items: null);
 
-        foreach (var property in typeProperties)
+        foreach (var member in typeMembers)
         {
-            // Skip properties that don't have validation attributes if we're not recursing
-            if (!(property.HasValidationAttributes || recurse))
+            // Skip members that don't have validation attributes if we're not recursing
+            if (!(member.HasValidationAttributes || recurse))
             {
                 continue;
             }
 
-            var propertyValue = property.GetValue(target);
-            var propertyValueType = propertyValue?.GetType();
-            var (properties, _) = _typeDetailsCache.Get(propertyValueType);
+            var memberValue = member.GetValue(target);
+            var memberValueType = memberValue?.GetType();
 
-            if (property.HasValidationAttributes)
+            if (member.HasValidationAttributes)
             {
-                validationContext.MemberName = property.Name;
-                validationContext.DisplayName = GetDisplayName(property);
+                validationContext.MemberName = member.Name;
+                validationContext.DisplayName = GetDisplayName(member);
                 validationResults ??= new();
-                bool propertyIsValid;
+                bool memberIsValid;
 #if NET11_0_OR_GREATER
-                if (property.HasAsyncValidationAttributes)
+                if (member.HasAsyncValidationAttributes)
                 {
                     ThrowIfAsyncNotAllowed(allowAsync);
-                    propertyIsValid = await Validator.TryValidateValueAsync(propertyValue, validationContext, validationResults, property.ValidationAttributes, cancellationToken).ConfigureAwait(false);
+                    memberIsValid = await Validator.TryValidateValueAsync(memberValue, validationContext, validationResults, member.ValidationAttributes, cancellationToken).ConfigureAwait(false);
                 }
                 else
 #endif
                 {
-                    propertyIsValid = Validator.TryValidateValue(propertyValue!, validationContext, validationResults, property.ValidationAttributes);
+                    memberIsValid = Validator.TryValidateValue(memberValue!, validationContext, validationResults, member.ValidationAttributes);
                 }
 
-                if (!propertyIsValid)
+                if (!memberIsValid)
                 {
-                    ProcessValidationResults(property.Name, validationResults, workingErrors, prefix);
+                    ProcessValidationResults(member.Name, validationResults, workingErrors, prefix);
                     isValid = false;
                 }
             }
 
-            if (recurse && propertyValue is not null &&
-                !TypeDetailsCache.IsNonValidatableType(propertyValueType!) &&
-                !TypeDetailsCache.DoNotRecurseIntoPropertiesOf(propertyValueType!) &&
-                (property.Recurse
-                 || serviceProvider is not null
-                 || typeof(IValidatableObject).IsAssignableFrom(propertyValueType)
-                 || typeof(IAsyncValidatableObject).IsAssignableFrom(propertyValueType)
-                 || properties.Any(p => p.Recurse)))
+            if (recurse && !member.SkipRecursion && memberValue is not null && memberValueType is not null &&
+                !TypeDetailsCache.IsNonValidatableType(memberValueType) &&
+                (member.Recurse
+                 || typeof(IValidatableObject).IsAssignableFrom(memberValueType)
+                 || typeof(IAsyncValidatableObject).IsAssignableFrom(memberValueType)
+                 || _typeDetailsCache.Get(memberValueType).Members.Any(m => m.Recurse)
+                 || (serviceProvider is not null && currentDepth <= MaxDepth
+                     && RequiresExternalValidation(memberValueType, serviceProvider, recurse: true, new HashSet<Type>()))))
             {
-                propertiesToRecurse!.Add(property, propertyValue);
+                membersToRecurse!.Add(member, memberValue);
             }
-        }
-
-        if (recurse && serviceProvider is not null)
-        {
-            AddServiceProviderPropertiesToRecurse(target, serviceProvider, typeProperties, propertiesToRecurse!);
         }
 
         if (recurse && currentDepth <= MaxDepth)
         {
+            if (serviceProvider is not null)
+            {
+                foreach (var member in externalCandidates)
+                {
+                    if (RequiresExternalValidation(member.Type, serviceProvider, recurse: true, new HashSet<Type>())
+                        && member.GetValue(target) is { } memberValue
+                        && !TypeDetailsCache.IsNonValidatableType(memberValue.GetType()))
+                    {
+                        membersToRecurse!.Add(member, memberValue);
+                    }
+                }
+            }
+
             // Validate IEnumerable
             if (target is IEnumerable targets)
             {
@@ -478,23 +485,23 @@ public static class MiniValidator
                 isValid = await validateTask.ConfigureAwait(false) && isValid;
             }
 
-            // Validate complex properties
-            if (propertiesToRecurse!.Count > 0)
+            // Validate complex members
+            if (membersToRecurse!.Count > 0)
             {
-                foreach (var property in propertiesToRecurse)
+                foreach (var member in membersToRecurse)
                 {
-                    var propertyDetails = property.Key;
-                    var propertyValue = property.Value;
+                    var memberDetails = member.Key;
+                    var memberValue = member.Value;
 
-                    if (propertyValue != null)
+                    if (memberValue != null)
                     {
                         RuntimeHelpers.EnsureSufficientExecutionStack();
 
-                        if (propertyDetails.IsEnumerable && propertyValue is IEnumerable propertyValues)
+                        if (memberDetails.IsEnumerable && memberValue is IEnumerable memberValues)
                         {
-                            var thePrefix = $"{prefix}{propertyDetails.Name}";
+                            var thePrefix = $"{prefix}{memberDetails.Name}";
 
-                            var validateTask = TryValidateEnumerable(propertyValues, serviceProvider, recurse, allowAsync, workingErrors, validatedObjects, cancellationToken, validationResults, thePrefix, currentDepth);
+                            var validateTask = TryValidateEnumerable(memberValues, serviceProvider, recurse, allowAsync, workingErrors, validatedObjects, cancellationToken, validationResults, thePrefix, currentDepth, validateCollection: true);
                             try
                             {
                                 ThrowIfAsyncNotAllowed(validateTask.IsCompleted, allowAsync);
@@ -508,11 +515,11 @@ public static class MiniValidator
 
                             isValid = await validateTask.ConfigureAwait(false) && isValid;
                         }
-                        else if (!propertyDetails.IsEnumerable)
+                        else if (!memberDetails.IsEnumerable)
                         {
-                            var thePrefix = $"{prefix}{propertyDetails.Name}."; // <-- Note trailing '.' here
+                            var thePrefix = $"{prefix}{memberDetails.Name}."; // <-- Note trailing '.' here
 
-                            var validateTask = TryValidateImpl(propertyValue, serviceProvider, recurse, allowAsync, workingErrors, validatedObjects, cancellationToken, validationResults, thePrefix, currentDepth + 1);
+                            var validateTask = TryValidateImpl(memberValue, serviceProvider, recurse, allowAsync, workingErrors, validatedObjects, cancellationToken, validationResults, thePrefix, currentDepth + 1);
                             try
                             {
                                 ThrowIfAsyncNotAllowed(validateTask.IsCompleted, allowAsync);
@@ -565,20 +572,7 @@ public static class MiniValidator
 
         if (serviceProvider is not null)
         {
-            validationContext.MemberName = null;
-            validationContext.DisplayName = validationContext.ObjectType.Name;
-
-            var externalResults = ValidateExternal(target, targetType, serviceProvider, validationContext);
-            if (externalResults is not null)
-            {
-                isValid = ProcessValidationResults(externalResults, workingErrors, prefix) && isValid;
-            }
-
-            var externalAsyncResults = await ValidateExternalAsync(target, targetType, serviceProvider, validationContext, allowAsync, cancellationToken).ConfigureAwait(false);
-            if (externalAsyncResults is not null)
-            {
-                isValid = ProcessValidationResults(externalAsyncResults, workingErrors, prefix) && isValid;
-            }
+            isValid = await ValidateWithExternalValidators(target, targetType, serviceProvider, validationContext, allowAsync, workingErrors, prefix, cancellationToken).ConfigureAwait(false) && isValid;
         }
 
         // Update state of target in tracking dictionary
@@ -586,9 +580,9 @@ public static class MiniValidator
 
         return isValid;
 
-        static string GetDisplayName(PropertyDetails property)
+        static string GetDisplayName(MemberDetails member)
         {
-            return property.DisplayAttribute?.GetName() ?? property.Name;
+            return member.DisplayAttribute?.GetName() ?? member.Name;
         }
     }
 
@@ -606,6 +600,21 @@ public static class MiniValidator
         {
             throw new InvalidOperationException($"An object in the validation graph requires async validation. Call the '{nameof(TryValidateAsync)}' method instead.");
         }
+    }
+
+    private static async ValueTask<bool> ValidateWithExternalValidators(
+        object target, Type targetType, IServiceProvider serviceProvider, ValidationContext validationContext,
+        bool allowAsync, Dictionary<string, List<string>> workingErrors, string? prefix, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        validationContext.MemberName = null;
+        validationContext.DisplayName = validationContext.ObjectType.Name;
+
+        var externalResults = ValidateExternal(target, targetType, serviceProvider, validationContext);
+        var isValid = externalResults is null || ProcessValidationResults(externalResults, workingErrors, prefix);
+
+        var externalAsyncResults = await ValidateExternalAsync(target, targetType, serviceProvider, validationContext, allowAsync, cancellationToken).ConfigureAwait(false);
+        return (externalAsyncResults is null || ProcessValidationResults(externalAsyncResults, workingErrors, prefix)) && isValid;
     }
 
     private static IEnumerable<ValidationResult>? ValidateExternal(object target, Type targetType, IServiceProvider serviceProvider, ValidationContext validationContext)
@@ -721,7 +730,7 @@ public static class MiniValidator
 
     private static bool RequiresExternalValidation(Type targetType, IServiceProvider serviceProvider, bool recurse, HashSet<Type> visited)
     {
-        if (!visited.Add(targetType))
+        if (TypeDetailsCache.IsNonValidatableType(targetType) || !visited.Add(targetType))
         {
             return false;
         }
@@ -743,32 +752,9 @@ public static class MiniValidator
             return true;
         }
 
-        if (TypeDetailsCache.DoNotRecurseIntoPropertiesOf(targetType) || TypeDetailsCache.IsNonValidatableType(targetType))
-        {
-            return false;
-        }
-
-        foreach (var property in targetType.GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.FlattenHierarchy))
-        {
-            if (property.GetIndexParameters().Length > 0
-                || property.GetCustomAttributes(typeof(SkipRecursionAttribute), inherit: true).Length > 0)
-            {
-                continue;
-            }
-
-            if (RequiresExternalValidation(property.PropertyType, serviceProvider, recurse, visited))
-            {
-                return true;
-            }
-
-            var propertyEnumerableType = TypeDetailsCache.GetEnumerableType(property.PropertyType);
-            if (propertyEnumerableType is not null && RequiresExternalValidation(propertyEnumerableType, serviceProvider, recurse, visited))
-            {
-                return true;
-            }
-        }
-
-        return false;
+        var (members, _, externalCandidates) = _typeDetailsCache.Get(targetType);
+        return members.Any(member => !member.SkipRecursion && RequiresExternalValidation(member.Type, serviceProvider, recurse, visited))
+            || externalCandidates.Any(member => RequiresExternalValidation(member.Type, serviceProvider, recurse, visited));
     }
 
     private static ExternalValidateDelegate CreateExternalValidateDelegate(Type targetType)
@@ -793,49 +779,6 @@ public static class MiniValidator
         return ((IAsyncValidate<TTarget>)validator).ValidateAsync((TTarget)target, validationContext);
     }
 
-    private static void AddServiceProviderPropertiesToRecurse(object target, IServiceProvider serviceProvider, PropertyDetails[] cachedProperties, Dictionary<PropertyDetails, object> propertiesToRecurse)
-    {
-        var cachedPropertyNames = new HashSet<string>(cachedProperties.Select(property => property.Name), StringComparer.Ordinal);
-
-        foreach (var property in target.GetType().GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.FlattenHierarchy))
-        {
-            if (cachedPropertyNames.Contains(property.Name)
-                || property.GetIndexParameters().Length > 0
-                || property.GetCustomAttributes(typeof(SkipRecursionAttribute), inherit: true).Length > 0)
-            {
-                continue;
-            }
-
-            var propertyEnumerableType = TypeDetailsCache.GetEnumerableType(property.PropertyType);
-            if (!RequiresExternalValidation(property.PropertyType, serviceProvider, recurse: true, new HashSet<Type>())
-                && (propertyEnumerableType is null || !RequiresExternalValidation(propertyEnumerableType, serviceProvider, recurse: true, new HashSet<Type>())))
-            {
-                continue;
-            }
-
-            var getter = PropertyHelper.MakeNullSafeFastPropertyGetter(property);
-            var propertyValue = getter(target);
-            if (propertyValue is null)
-            {
-                continue;
-            }
-
-            var propertyValueType = propertyValue.GetType();
-            var valueEnumerableType = TypeDetailsCache.GetEnumerableType(propertyValueType);
-            if (valueEnumerableType is null
-                && TypeDetailsCache.DoNotRecurseIntoPropertiesOf(propertyValueType)
-                || TypeDetailsCache.IsNonValidatableType(propertyValueType))
-            {
-                continue;
-            }
-
-            var enumerableType = propertyEnumerableType ?? valueEnumerableType;
-            propertiesToRecurse.Add(
-                new PropertyDetails(property.Name, null, property.PropertyType, getter, Array.Empty<ValidationAttribute>(), true, enumerableType),
-                propertyValue);
-        }
-    }
-
     private static async ValueTask<bool> TryValidateEnumerable(
         IEnumerable items,
         IServiceProvider? serviceProvider,
@@ -846,8 +789,17 @@ public static class MiniValidator
         CancellationToken cancellationToken,
         List<ValidationResult>? validationResults,
         string? prefix = null,
-        int currentDepth = 0)
+        int currentDepth = 0,
+        bool validateCollection = false)
     {
+        var collectionProvider = serviceProvider is not null && validateCollection && !TypeDetailsCache.IsNonValidatableType(items.GetType())
+            ? serviceProvider
+            : null;
+        if (collectionProvider is not null && !validatedObjects.TryAdd(items, null))
+        {
+            return validatedObjects[items] != false;
+        }
+
         var isValid = true;
         // Validate each instance in the collection
         var index = 0;
@@ -875,6 +827,14 @@ public static class MiniValidator
             isValid = await validateTask.ConfigureAwait(false) && isValid;
             index++;
         }
+
+        if (collectionProvider is not null)
+        {
+            var validationContext = new ValidationContext(items, serviceProvider: collectionProvider, items: null);
+            isValid = await ValidateWithExternalValidators(items, items.GetType(), collectionProvider, validationContext, allowAsync, workingErrors, $"{prefix}.", cancellationToken).ConfigureAwait(false) && isValid;
+            validatedObjects[items] = isValid;
+        }
+
         return isValid;
     }
 
@@ -948,21 +908,25 @@ public static class MiniValidator
         }
     }
 
-    private static void ProcessValidationResults(string propertyName, ICollection<ValidationResult> validationResults, Dictionary<string, List<string>> errors, string? prefix)
+    private static void ProcessValidationResults(string memberName, ICollection<ValidationResult> validationResults, Dictionary<string, List<string>> errors, string? prefix)
     {
         if (validationResults.Count == 0)
         {
             return;
         }
 
-        var errorsList = new List<string>(validationResults.Count);
+        var key = $"{prefix}{memberName}";
+        if (!errors.TryGetValue(key, out var errorsList))
+        {
+            errorsList = new List<string>(validationResults.Count);
+            errors.Add(key, errorsList);
+        }
 
         foreach (var result in validationResults)
         {
             errorsList.Add(result.ErrorMessage ?? "");
         }
 
-        errors.Add($"{prefix}{propertyName}", errorsList);
         validationResults.Clear();
     }
 }
