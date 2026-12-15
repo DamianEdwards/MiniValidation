@@ -43,6 +43,19 @@ Apply a `ValidationAttribute` to a type to validate the object as a whole. On a 
 
 An error without member names is keyed by the object's path: `""` at the root, `Child` for a nested object, or `Items[0]` for a collection item. When an attribute supplies member names, the keys are relative to the object, such as `Child.Name`.
 
+### Validate a C# union (.NET 11+)
+
+With recursion enabled, MiniValidation validates the active case through the union's public `Value` property. Error keys include `Value`, matching the default ASP.NET Core MVC and Minimal API validation paths. A default union with no active value has no case to validate.
+
+```csharp
+Pet pet = new Cat(null);
+MiniValidator.TryValidate(new Request(pet), out var errors); // Pet.Value.Name
+
+record Request(Pet Pet);
+union Pet(Cat, int);
+record Cat([property: Required] string? Name);
+```
+
 ### Use services from validators
 
 ```csharp
