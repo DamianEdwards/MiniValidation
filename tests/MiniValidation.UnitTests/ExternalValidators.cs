@@ -597,4 +597,143 @@ public class ExternalValidators
             yield return new ValidationResult("External only target is invalid.");
         }
     }
+
+    [Theory]
+    [InlineData(false, "", "Type error.", false)]
+    [InlineData(true, "Name", "External error.", true)]
+    public void TryValidate_Runs_External_Validators_After_Type_Attributes(bool typeAttributeSucceeds, string errorKey, string message, bool externalRuns)
+    {
+        var validator = new TypeAttributedTargetValidator();
+        using var serviceProvider = new ServiceCollection()
+            .AddSingleton<IValidate<TypeAttributedTarget>>(validator)
+            .BuildServiceProvider();
+        var target = new TypeAttributedTarget { TypeAttributeSucceeds = typeAttributeSucceeds };
+
+        Assert.True(MiniValidator.RequiresValidation(typeof(TypeAttributedTarget), serviceProvider));
+        Assert.False(MiniValidator.TryValidate(target, serviceProvider, out var errors));
+
+        var error = Assert.Single(errors);
+        Assert.Equal(errorKey, error.Key);
+        Assert.Equal(message, Assert.Single(error.Value));
+        Assert.Equal(externalRuns, validator.Calls == 1);
+    }
+
+    [Fact]
+    public async Task TryValidateAsync_Validates_Children_Of_Type_Attributed_Target_With_External_Validators()
+    {
+        using var serviceProvider = new ServiceCollection()
+            .AddSingleton<IAsyncValidate<ExternalWidget>, ExternalWidgetAsyncNameValidator>()
+            .BuildServiceProvider();
+        var target = new TypeAttributedTarget { Child = new ExternalWidget { Name = "no" } };
+
+        var (isValid, errors) = await MiniValidator.TryValidateAsync(target, serviceProvider);
+
+        Assert.False(isValid);
+        Assert.Equal(2, errors.Count);
+        Assert.Equal("Type error.", Assert.Single(errors[""]));
+        Assert.Single(errors["Child.Name"]);
+    }
+
+    [Theory]
+    [InlineData(false, "Collection type error.")]
+    [InlineData(true, "External collection error.")]
+    public void TryValidate_Runs_Collection_Validator_Once_For_Type_Attributed_Collection(bool typeAttributeSucceeds, string collectionError)
+    {
+        var validator = new TypeAttributedCollectionValidator();
+        using var serviceProvider = new ServiceCollection()
+            .AddSingleton<IValidate<TypeAttributedCollection>>(validator)
+            .AddSingleton<IValidate<ExternalWidget>, ExternalWidgetNameValidator>()
+            .BuildServiceProvider();
+        var target = new TypeAttributedCollectionHolder
+        {
+            Items = new TypeAttributedCollection(typeAttributeSucceeds) { new ExternalWidget { Name = "no" } }
+        };
+
+        Assert.False(MiniValidator.TryValidate(target, serviceProvider, out var errors));
+
+        Assert.Equal(2, errors.Count);
+        Assert.Single(errors["Items[0].Name"]);
+        Assert.Equal(typeAttributeSucceeds ? 1 : 0, validator.Calls);
+        Assert.Equal(collectionError, Assert.Single(errors["Items"]));
+    }
+
+#if NET11_0_OR_GREATER
+    [Fact]
+    public void TryValidate_Uses_External_Validator_For_Active_Union_Case()
+    {
+        using var serviceProvider = new ServiceCollection()
+            .AddSingleton<IValidate<ExternalWidget>, ExternalWidgetNameValidator>()
+            .BuildServiceProvider();
+        var target = new UnionHolder(new ExternalWidget { Name = "no" }, [42, new ExternalWidget { Name = "no" }]);
+
+        Assert.True(MiniValidator.RequiresValidation(typeof(UnionHolder), serviceProvider));
+        Assert.False(MiniValidator.TryValidate(target, serviceProvider, out var errors));
+
+        Assert.Equal(2, errors.Count);
+        Assert.Contains("Widget.Value.Name", errors.Keys);
+        Assert.Contains("Widgets[1].Value.Name", errors.Keys);
+        Assert.True(MiniValidator.TryValidate(new UnionHolder(42, []), serviceProvider, out _));
+    }
+
+    private union WidgetUnion(ExternalWidget, int);
+
+    private sealed record UnionHolder(WidgetUnion Widget, WidgetUnion[] Widgets);
+#endif
+
+    [TypeAttributedTarget]
+    private sealed class TypeAttributedTarget
+    {
+        public bool TypeAttributeSucceeds { get; init; }
+
+        public ExternalWidget? Child { get; init; }
+    }
+
+    [AttributeUsage(AttributeTargets.Class)]
+    private sealed class TypeAttributedTargetAttribute : ValidationAttribute
+    {
+        protected override ValidationResult? IsValid(object? value, ValidationContext validationContext) =>
+            ((TypeAttributedTarget)value!).TypeAttributeSucceeds ? ValidationResult.Success : new ValidationResult("Type error.");
+    }
+
+    private sealed class TypeAttributedTargetValidator : IValidate<TypeAttributedTarget>
+    {
+        public int Calls { get; private set; }
+
+        public IEnumerable<ValidationResult> Validate(TypeAttributedTarget target, ValidationContext validationContext)
+        {
+            Calls++;
+            yield return new ValidationResult("External error.", new[] { "Name" });
+        }
+    }
+
+    private sealed class TypeAttributedCollectionHolder
+    {
+        public TypeAttributedCollection? Items { get; init; }
+    }
+
+    [TypeAttributedCollection]
+    private sealed class TypeAttributedCollection : List<ExternalWidget>
+    {
+        public TypeAttributedCollection(bool typeAttributeSucceeds) => TypeAttributeSucceeds = typeAttributeSucceeds;
+
+        public bool TypeAttributeSucceeds { get; }
+    }
+
+    [AttributeUsage(AttributeTargets.Class)]
+    private sealed class TypeAttributedCollectionAttribute : ValidationAttribute
+    {
+        protected override ValidationResult? IsValid(object? value, ValidationContext validationContext) =>
+            ((TypeAttributedCollection)value!).TypeAttributeSucceeds ? ValidationResult.Success : new ValidationResult("Collection type error.");
+    }
+
+    private sealed class TypeAttributedCollectionValidator : IValidate<TypeAttributedCollection>
+    {
+        public int Calls { get; private set; }
+
+        public IEnumerable<ValidationResult> Validate(TypeAttributedCollection target, ValidationContext validationContext)
+        {
+            Calls++;
+            yield return new ValidationResult("External collection error.");
+        }
+    }
 }
