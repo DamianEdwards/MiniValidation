@@ -1,107 +1,32 @@
-﻿using System.ComponentModel.DataAnnotations;
-using BenchmarkDotNet.Attributes;
-using BenchmarkDotNet.Jobs;
+using System.Diagnostics;
 using BenchmarkDotNet.Running;
-using MiniValidation;
 
-BenchmarkRunner.Run<Benchmarks>();
-
-#pragma warning disable CA1050 // Declare types in namespaces
-//[SimpleJob(RuntimeMoniker.Net472)]
-//[SimpleJob(RuntimeMoniker.Net60)]
-[SimpleJob(RuntimeMoniker.Net70, baseline: true)]
-[MemoryDiagnoser]
-public class Benchmarks
+if (args.Length == 3 && args[0] == "--profile")
 {
-    [GlobalSetup]
-#pragma warning disable CA1822 // Mark members as static
-    public void Initialize()
+    var scenario = args[1];
+    var duration = args[2];
+    using var benchmarks = new ValidationBenchmarks();
+    benchmarks.Initialize();
+    var seconds = int.Parse(duration, System.Globalization.CultureInfo.InvariantCulture);
+    for (var i = 0; i < 10_000; i++)
     {
-        // Prime the internal type cache of MiniValidator
-        var types = typeof(BenchmarkTypes).GetNestedTypes();
-        foreach (var type in types)
+        benchmarks.RunScenario(scenario);
+    }
+
+    Console.WriteLine($"Profiling {scenario} for {seconds}s on {System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription}");
+    var stopwatch = Stopwatch.StartNew();
+    long operations = 0;
+    while (stopwatch.Elapsed.TotalSeconds < seconds)
+    {
+        for (var i = 0; i < 256; i++)
         {
-            var target = Activator.CreateInstance(type);
-            MiniValidator.TryValidate(target, recurse: true, allowAsync: false, out var _);
+            benchmarks.RunScenario(scenario);
         }
+        operations += 256;
     }
-
-    [Benchmark(Baseline = true)]
-    public (bool, IDictionary<string, string[]>) NothingToValidate()
-    {
-        var target = new BenchmarkTypes.TodoWithNoValidation();
-        var isValid = MiniValidator.TryValidate(target, out var errors);
-        return (isValid, errors);
-    }
-
-    [Benchmark]
-    public (bool, IDictionary<string, string[]>) SinglePropertyToValidate_NoRecursion_Valid()
-    {
-        var target = new BenchmarkTypes.Todo { Title = "This is the title" };
-        var isValid = MiniValidator.TryValidate(target, recurse: false, allowAsync: false, out var errors);
-        return (isValid, errors);
-    }
-
-    [Benchmark]
-    public (bool, IDictionary<string, string[]>) SinglePropertyToValidate_NoRecursion_Invalid()
-    {
-        var target = new BenchmarkTypes.Todo { Title = "" };
-        var isValid = MiniValidator.TryValidate(target, recurse: false, allowAsync: false, out var errors);
-        return (isValid, errors);
-    }
-
-    [Benchmark]
-    public (bool, IDictionary<string, string[]>) OneLevelHierarchy_Valid()
-    {
-        var target = new BenchmarkTypes.Todo { Title = "This is the title" };
-        target.Tags.Add(new() { Name = "A tag" });
-        var isValid = MiniValidator.TryValidate(target, out var errors);
-        return (isValid, errors);
-    }
-
-    [Benchmark]
-    public (bool, IDictionary<string, string[]>) OneLevelHierarchy_Invalid()
-    {
-        var target = new BenchmarkTypes.Todo { Title = "This is the title" };
-        target.Tags.Add(new() { Name = "" });
-        var isValid = MiniValidator.TryValidate(target, out var errors);
-        return (isValid, errors);
-    }
-#pragma warning restore CA1822 // Mark members as static
+    Console.WriteLine($"{operations:N0} operations in {stopwatch.Elapsed.TotalSeconds:F3}s");
 }
-
-public class BenchmarkTypes
+else
 {
-    public class TodoWithNoValidation
-    {
-        public int Id { get; set; }
-
-        public string Title { get; set; } = default!;
-
-        public bool IsComplete { get; set; }
-    }
-
-    public class Todo
-    {
-        private List<Tag>? _tags;
-
-        public int Id { get; set; }
-
-        [Required]
-        public string Title { get; set; } = default!;
-
-        public bool IsComplete { get; set; }
-
-        public IList<Tag> Tags
-        {
-            get => _tags ??= new List<Tag>();
-        }
-    }
-
-    public class Tag
-    {
-        [Required]
-        public string Name { get; set; } = default!;
-    }
+    BenchmarkSwitcher.FromAssembly(typeof(ValidationBenchmarks).Assembly).Run(args);
 }
-#pragma warning restore CA1050 // Declare types in namespaces

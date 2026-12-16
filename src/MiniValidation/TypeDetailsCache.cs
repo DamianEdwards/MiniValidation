@@ -97,6 +97,17 @@ internal class TypeDetailsCache
         return Get(type, state);
     }
 
+    public TypeRootDetails GetRoot(Type type)
+    {
+        var state = GetState();
+        if (!state.Roots.TryGetValue(type, out var root))
+        {
+            root = state.Roots.GetOrAdd(type, new TypeRootDetails(type, Get(type, state)));
+        }
+
+        return root;
+    }
+
     private CacheState GetState()
     {
         CacheState state;
@@ -149,11 +160,29 @@ internal class TypeDetailsCache
         }
 
         var details = Get(type, state);
-        return IsValidatableObject(type) || details.HasValidationAttributes
-            || details.Members.Any(static member => member.HasValidationAttributes)
-            || (GetDeclaredElementType(type) is { } elementType && HasDeclaredValidation(elementType, visited, state))
-            || details.Members.Any(member => !member.SkipRecursion && HasDeclaredValidation(member.Type, visited, state))
-            || details.ExternalCandidates.Any(member => HasDeclaredValidation(member.Type, visited, state));
+        if (IsValidatableObject(type) || details.HasValidationAttributes || details.HasMemberValidationAttributes
+            || (GetDeclaredElementType(type) is { } elementType && HasDeclaredValidation(elementType, visited, state)))
+        {
+            return true;
+        }
+
+        foreach (var member in details.Members)
+        {
+            if (!member.SkipRecursion && HasDeclaredValidation(member.Type, visited, state))
+            {
+                return true;
+            }
+        }
+
+        foreach (var member in details.ExternalCandidates)
+        {
+            if (HasDeclaredValidation(member.Type, visited, state))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     // Returns whether validating an object of the specified type (or its descendants) requires async validation.
@@ -365,6 +394,7 @@ internal class TypeDetailsCache
         public long Version { get; }
         public ConcurrentDictionary<Type, TypeDetails> Details { get; } = new();
         public ConcurrentDictionary<Type, bool> DeclaredValidation { get; } = new();
+        public ConcurrentDictionary<Type, TypeRootDetails> Roots { get; } = new();
     }
 
     private static bool IsValidatableObject(Type type) =>
@@ -677,7 +707,82 @@ internal class TypeDetailsCache
 // ExternalCandidates also retain declared edges for reachability checks when polymorphic traversal is disabled.
 internal readonly record struct TypeDetails(MemberDetails[] Members, ValidationAttribute[] ValidationAttributes, bool HasAsyncValidationAttributes, bool RequiresAsync, MemberDetails[] ExternalCandidates)
 {
+    private readonly MemberFlags _memberFlags = GetMemberFlags(Members);
+
     public bool HasValidationAttributes => ValidationAttributes.Length > 0;
+
+    public bool HasMemberValidationAttributes => (_memberFlags & MemberFlags.HasValidationAttributes) != 0;
+
+    public bool HasMemberAsyncValidationAttributes => (_memberFlags & MemberFlags.HasAsyncValidationAttributes) != 0;
+
+    public bool HasRecursiveMembers => (_memberFlags & MemberFlags.Recurse) != 0;
+
+    private static MemberFlags GetMemberFlags(MemberDetails[] members)
+    {
+        var flags = MemberFlags.None;
+        foreach (var member in members)
+        {
+            if (member.HasValidationAttributes)
+            {
+                flags |= MemberFlags.HasValidationAttributes;
+            }
+
+            if (member.HasAsyncValidationAttributes)
+            {
+                flags |= MemberFlags.HasAsyncValidationAttributes;
+            }
+
+            if (member.Recurse)
+            {
+                flags |= MemberFlags.Recurse;
+            }
+        }
+
+        return flags;
+    }
+
+    [Flags]
+    private enum MemberFlags : byte
+    {
+        None = 0,
+        HasValidationAttributes = 1,
+        HasAsyncValidationAttributes = 2,
+        Recurse = 4,
+    }
+}
+
+// Root-level answers memoized per cache state so TypeDescriptor refreshes discard them with the type details.
+internal sealed class TypeRootDetails
+{
+    private const int Unknown = 0, False = 1, True = 2;
+    private int _requiresValidation;
+    private int _requiresShallowValidation;
+
+    public TypeRootDetails(Type type, TypeDetails details)
+    {
+        Details = details;
+        IsValidatableObject = typeof(IValidatableObject).IsAssignableFrom(type);
+        IsAsyncValidatableObject = typeof(IAsyncValidatableObject).IsAssignableFrom(type);
+        IsEnumerable = typeof(System.Collections.IEnumerable).IsAssignableFrom(type);
+    }
+
+    public TypeDetails Details { get; }
+
+    public bool IsValidatableObject { get; }
+
+    public bool IsAsyncValidatableObject { get; }
+
+    public bool IsEnumerable { get; }
+
+    public bool TryGetRequiresValidation(bool recurse, out bool requiresValidation)
+    {
+        var value = Volatile.Read(ref recurse ? ref _requiresValidation : ref _requiresShallowValidation);
+        requiresValidation = value == True;
+        return value != Unknown;
+    }
+
+    public void SetRequiresValidation(bool recurse, bool requiresValidation) =>
+        Volatile.Write(ref recurse ? ref _requiresValidation : ref _requiresShallowValidation, requiresValidation ? True : False);
 }
 
 internal record MemberDetails(string Name, DisplayAttribute? DisplayAttribute, Type Type, Func<object, object?> MemberGetter, ValidationAttribute[] ValidationAttributes, bool Recurse, bool SkipRecursion, Type? EnumerableType, bool ChildRequiresAsync = false)
