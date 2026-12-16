@@ -52,11 +52,11 @@ public static class MiniValidator
         RequiresValidation(targetType, recurse, _typeDetailsCache);
 
     /// <summary>
-    /// Determines whether the root type has anything to validate under the supplied child suppression rules.
+    /// Determines whether the root type has anything to validate under the supplied traversal options.
     /// </summary>
     /// <param name="targetType">The type to check as the root of validation.</param>
     /// <param name="recurse">Whether to check for validation on descendants.</param>
-    /// <param name="options">The child validation options.</param>
+    /// <param name="options">The validation options.</param>
     /// <returns>Whether the type or its descendants may require validation.</returns>
     public static bool RequiresValidation(Type targetType, bool recurse, MiniValidationOptions options)
     {
@@ -79,7 +79,11 @@ public static class MiniValidator
         }
 
         var details = cache.Get(targetType);
-        return details.HasValidationAttributes || details.Members.Any(m => m.HasValidationAttributes || recurse);
+        return details.HasValidationAttributes
+            || (cache.EnablePolymorphicTraversal
+                ? details.Members.Any(m => m.HasValidationAttributes || recurse)
+                : details.Members.Any(m => m.HasValidationAttributes || (recurse && !m.SkipRecursion && cache.HasDeclaredValidation(m.Type)))
+                    || (recurse && details.ExternalCandidates.Any(m => cache.HasDeclaredValidation(m.Type))));
     }
 
     /// <summary>
@@ -447,7 +451,8 @@ public static class MiniValidator
         string? prefix = null,
         int currentDepth = 0,
         string? enumerablePrefix = null,
-        bool itemsRequireAsync = false)
+        bool itemsRequireAsync = false,
+        Type? declaredType = null)
     {
         if (target is null)
         {
@@ -476,6 +481,7 @@ public static class MiniValidator
         validatedObjects.Add(target, null);
 
         var cache = validationState.Cache;
+        var enablePolymorphicTraversal = cache.EnablePolymorphicTraversal;
         var typeDetails = cache.Get(targetType);
         var errorNames = cache.GetErrorNames(targetType);
 
@@ -485,8 +491,11 @@ public static class MiniValidator
 
         foreach (var member in typeDetails.Members)
         {
+            var declaredRecurse = !enablePolymorphicTraversal && recurse && !member.SkipRecursion
+                && RequiresDeclaredChildValidation(member.Type, serviceProvider, validationState);
+
             // Skip members that don't have validation attributes if we're not recursing
-            if (!(member.HasValidationAttributes || recurse))
+            if (!(member.HasValidationAttributes || (enablePolymorphicTraversal ? recurse : declaredRecurse)))
             {
                 continue;
             }
@@ -509,7 +518,7 @@ public static class MiniValidator
                 }
             }
 
-            if (!recurse || member.SkipRecursion)
+            if (!recurse || member.SkipRecursion || (!enablePolymorphicTraversal && !declaredRecurse))
             {
                 continue;
             }
@@ -532,7 +541,7 @@ public static class MiniValidator
                 validationState.HasUnresolvedAsyncBranch |= trackAsyncBranch;
             }
 
-            if (member.Recurse
+            if (declaredRecurse || member.Recurse
                  || typeof(IValidatableObject).IsAssignableFrom(memberValueType)
                  || typeof(IAsyncValidatableObject).IsAssignableFrom(memberValueType)
                  || HasRecursiveValidation(memberValueType, cache)
@@ -569,13 +578,28 @@ public static class MiniValidator
 
         if (recurse && currentDepth <= MaxDepth)
         {
-            if (serviceProvider is not null)
+            if (serviceProvider is not null || !enablePolymorphicTraversal)
             {
                 foreach (var member in typeDetails.ExternalCandidates)
                 {
-                    if (RequiresExternalValidation(member.Type, serviceProvider, recurse: true, new HashSet<Type>(), validationState)
-                        && member.GetValue(target) is { } memberValue
-                        && !cache.SuppressesChildValidation(memberValue.GetType()))
+                    if (!(enablePolymorphicTraversal
+                        ? serviceProvider is not null && RequiresExternalValidation(member.Type, serviceProvider, recurse: true, new HashSet<Type>(), validationState)
+                        : RequiresDeclaredChildValidation(member.Type, serviceProvider, validationState)))
+                    {
+                        continue;
+                    }
+
+                    var trackAsyncBranch = !enablePolymorphicTraversal
+                        && validationState.DeclaredAsyncTarget is not null && member.ChildRequiresAsync;
+                    if (member.GetValue(target) is not { } memberValue)
+                    {
+                        validationState.HasUnresolvedAsyncBranch |= trackAsyncBranch;
+                    }
+                    else if (cache.SuppressesChildValidation(memberValue.GetType()))
+                    {
+                        validationState.SkippedAsyncBranch |= trackAsyncBranch;
+                    }
+                    else
                     {
                         membersToRecurse!.Add(member, memberValue);
                     }
@@ -583,11 +607,14 @@ public static class MiniValidator
             }
 
             // Validate IEnumerable
-            if (target is IEnumerable targets)
+            var declaredItemType = declaredType is null ? null : cache.GetDeclaredElementType(declaredType);
+            if (target is IEnumerable targets
+                && (declaredType is null || (declaredItemType is not null
+                    && RequiresDeclaredChildValidation(declaredItemType, serviceProvider, validationState))))
             {
                 RuntimeHelpers.EnsureSufficientExecutionStack();
 
-                var validateTask = TryValidateEnumerable(targets, serviceProvider, recurse, allowAsync, workingErrors, validationState, cancellationToken, validationResults, enumerablePrefix ?? prefix, currentDepth, itemsRequireAsync: itemsRequireAsync);
+                var validateTask = TryValidateEnumerable(targets, serviceProvider, recurse, allowAsync, workingErrors, validationState, cancellationToken, validationResults, enumerablePrefix ?? prefix, currentDepth, itemsRequireAsync: itemsRequireAsync, declaredItemType: declaredItemType);
 
                 try
                 {
@@ -617,7 +644,15 @@ public static class MiniValidator
 
                         var memberPrefix = $"{prefix}{GetErrorName(memberDetails.Name, errorNames)}";
                         ValueTask<bool> validateTask;
-                        if (memberDetails.IsEnumerable && memberValue is IEnumerable memberValues)
+                        if (!enablePolymorphicTraversal)
+                        {
+                            var isDeclaredEnumerable = cache.GetDeclaredElementType(memberDetails.Type) is not null;
+                            validateTask = TryValidateImpl(memberValue, serviceProvider, recurse, allowAsync, workingErrors, validationState, cancellationToken, validationResults,
+                                memberPrefix + ".", isDeclaredEnumerable ? currentDepth : currentDepth + 1,
+                                enumerablePrefix: isDeclaredEnumerable ? memberPrefix : null,
+                                itemsRequireAsync: memberDetails.ChildRequiresAsync, declaredType: memberDetails.Type);
+                        }
+                        else if (memberDetails.IsEnumerable && memberValue is IEnumerable memberValues)
                         {
                             // Collections with type attributes validate themselves, including registered validators, in TryValidateImpl.
                             validateTask = cache.Get(memberValue.GetType()).HasValidationAttributes
@@ -702,6 +737,11 @@ public static class MiniValidator
         var details = cache.Get(type);
         return details.HasValidationAttributes || details.Members.Any(m => m.Recurse);
     }
+
+    private static bool RequiresDeclaredChildValidation(Type type, IServiceProvider? serviceProvider, ValidationState state) =>
+        state.Cache.HasDeclaredValidation(type)
+        || (serviceProvider is not null && !state.Cache.SuppressesChildValidation(type)
+            && RequiresExternalValidation(type, serviceProvider, recurse: true, new HashSet<Type>(), state));
 
     private static ValueTask<bool> TryValidateAttributes(
         object? value, ValidationContext context, List<ValidationResult> results, ValidationAttribute[] attributes,
@@ -891,7 +931,7 @@ public static class MiniValidator
         var enumerableType = TypeDetailsCache.GetExternalEnumerableType(targetType);
         if (enumerableType is not null
             && !cache.SuppressesChildValidation(enumerableType)
-            && (!enumerableType.IsSealed
+            && ((cache.EnablePolymorphicTraversal && !enumerableType.IsSealed)
                 || RequiresExternalValidation(enumerableType, serviceProvider, recurse, visited, validationState)))
         {
             return true;
@@ -999,7 +1039,8 @@ public static class MiniValidator
         string? prefix = null,
         int currentDepth = 0,
         bool validateCollection = false,
-        bool itemsRequireAsync = false)
+        bool itemsRequireAsync = false,
+        Type? declaredItemType = null)
     {
         var validatedObjects = validationState.ValidatedObjects;
         var collectionProvider = serviceProvider is not null && validateCollection && !validationState.Cache.SuppressesChildValidation(items.GetType())
@@ -1029,8 +1070,10 @@ public static class MiniValidator
             }
 
             var itemPrefix = $"{prefix}[{index}].";
-
-            var validateTask = TryValidateImpl(item, serviceProvider, recurse, allowAsync, workingErrors, validationState, cancellationToken, validationResults, itemPrefix, currentDepth + 1);
+            var validateTask = TryValidateImpl(item, serviceProvider, recurse, allowAsync, workingErrors, validationState, cancellationToken, validationResults,
+                itemPrefix, currentDepth + 1,
+                enumerablePrefix: declaredItemType is not null && validationState.Cache.GetDeclaredElementType(declaredItemType) is not null ? itemPrefix[..^1] : null,
+                declaredType: declaredItemType);
             try
             {
                 ThrowIfAsyncNotAllowed(validateTask.IsCompleted, allowAsync);

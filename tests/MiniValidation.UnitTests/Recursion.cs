@@ -1,10 +1,146 @@
-﻿using System.ComponentModel;
+﻿using System.Collections;
+using System.ComponentModel;
+using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace MiniValidation.UnitTests;
 
 public class Recursion
 {
+    [Fact]
+    public void Disabling_Polymorphic_Traversal_Skips_Getters_In_Both_Cache_Initializer_Orders()
+    {
+        var model = new ModelWithPolymorphicGetter();
+        var disabled = new MiniValidationOptions { EnablePolymorphicTraversal = false, JsonSerializerOptions = new(JsonSerializerDefaults.Web) };
+        var enabled = new MiniValidationOptions { JsonSerializerOptions = new(JsonSerializerDefaults.Web) };
+        var disabledAgain = new MiniValidationOptions { JsonSerializerOptions = new(JsonSerializerDefaults.Web), EnablePolymorphicTraversal = false };
+
+        Assert.False(MiniValidator.RequiresValidation(model.GetType(), recurse: true, disabled));
+        Assert.True(MiniValidator.TryValidate(model, out _, disabled));
+        Assert.False(MiniValidator.TryValidate(model, out var errors, enabled));
+        Assert.Equal("onlyAtRuntime.derivedValue", Assert.Single(errors).Key);
+        Assert.True(MiniValidator.TryValidate(model, out _, disabledAgain));
+        Assert.Equal(1, model.GetterCalls);
+    }
+
+    [Fact]
+    public async Task Disabling_Polymorphic_Traversal_Preserves_Member_Rules_And_Runtime_Rules_On_Reached_Objects()
+    {
+        var options = new MiniValidationOptions { EnablePolymorphicTraversal = false };
+        var model = new ModelWithDeclaredBranches();
+
+        var (valid, errors) = await MiniValidator.TryValidateAsync(model, null, recurse: true, default, options);
+
+        Assert.False(valid);
+        Assert.Equal(new[] { "Items[0][0].DerivedValue", "Missing", "Skipped.Value" }, errors.Keys.Order());
+        Assert.Equal(1, model.CheckedGetterCalls);
+        Assert.Equal(0, model.Skipped.EnumerationCount);
+        Assert.False(MiniValidator.TryValidate((object)new RuntimeRules(), out errors, options));
+        Assert.Equal("DerivedValue", Assert.Single(errors).Key);
+    }
+
+    [Fact]
+    public void Disabling_Polymorphic_Traversal_Keeps_Declared_Collection_Validators_Only()
+    {
+        using var services = new ServiceCollection()
+            .AddSingleton<IValidate<ExternalOnly>, ExternalOnlyValidator>()
+            .BuildServiceProvider();
+        var model = new
+        {
+            Declared = new[] { new ExternalOnly() },
+            Runtime = new object[] { new ExternalOnly() }
+        };
+
+        Assert.False(MiniValidator.TryValidate(model, out var errors, new MiniValidationOptions { EnablePolymorphicTraversal = false }, services));
+        Assert.Equal("Declared[0].Value", Assert.Single(errors).Key);
+        Assert.False(MiniValidator.TryValidate(model, services, out errors));
+        Assert.Contains("Runtime[0].Value", errors.Keys);
+    }
+
+    private sealed class ModelWithPolymorphicGetter
+    {
+        public int GetterCalls;
+
+        public object OnlyAtRuntime
+        {
+            get
+            {
+                GetterCalls++;
+                return new RuntimeRules();
+            }
+        }
+    }
+
+    private sealed class ModelWithDeclaredBranches
+    {
+        public int CheckedGetterCalls;
+
+        [Required]
+        public object Checked
+        {
+            get
+            {
+                CheckedGetterCalls++;
+                return new RuntimeRules();
+            }
+        }
+
+        [Required]
+        public object? Missing { get; }
+
+        public DeclaredRules[][] Items { get; } = new[] { new DeclaredRules[] { new RuntimeRules() } };
+
+        public CollectionWithOwnValidation Skipped { get; } = new();
+
+        public CycleStart Cycle => throw new InvalidOperationException();
+    }
+
+    private sealed class CycleStart
+    {
+        public CycleEnd? End { get; }
+    }
+
+    private sealed class CycleEnd
+    {
+        public CycleStart? Start { get; }
+    }
+
+    private class DeclaredRules
+    {
+        [Required]
+        public string Value { get; } = "valid";
+    }
+
+    private sealed class RuntimeRules : DeclaredRules
+    {
+        [Required]
+        public string? DerivedValue { get; }
+    }
+
+    private sealed class CollectionWithOwnValidation : IEnumerable<object>
+    {
+        [Required]
+        public string? Value { get; }
+
+        public int EnumerationCount;
+
+        public IEnumerator<object> GetEnumerator()
+        {
+            EnumerationCount++;
+            yield return new RuntimeRules();
+        }
+
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    private sealed class ExternalOnly { }
+
+    private sealed class ExternalOnlyValidator : IValidate<ExternalOnly>
+    {
+        public IEnumerable<ValidationResult> Validate(ExternalOnly target, ValidationContext validationContext) =>
+            new[] { new ValidationResult("Invalid value.", new[] { "Value" }) };
+    }
+
     [Fact]
     public void Declared_Suppression_Skips_Getter_But_Preserves_Member_Validation()
     {
@@ -56,12 +192,20 @@ public class Recursion
     public void TypeDescriptor_Refresh_Invalidates_Options_Metadata_Including_Parents()
     {
         var options = new MiniValidationOptions { SuppressChildValidationTypes = new[] { typeof(Uri) } };
+        var declaredOptions = new MiniValidationOptions
+        {
+            EnablePolymorphicTraversal = false,
+            SuppressChildValidationTypes = new[] { typeof(Uri) }
+        };
         var model = new ModelWithRuntimeMetadata();
 
         Assert.True(MiniValidator.TryValidate(model, out _, options));
+        Assert.False(MiniValidator.RequiresValidation(model.GetType(), recurse: true, declaredOptions));
         typeof(ChildWithRuntimeMetadata).AttachAttribute(nameof(ChildWithRuntimeMetadata.Value), _ => new RequiredAttribute());
 
         Assert.False(MiniValidator.TryValidate(model, out var errors, options));
+        Assert.Equal("Child.Value", Assert.Single(errors).Key);
+        Assert.False(MiniValidator.TryValidate(model, out errors, declaredOptions));
         Assert.Equal("Child.Value", Assert.Single(errors).Key);
     }
 

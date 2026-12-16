@@ -21,6 +21,7 @@ internal class TypeDetailsCache
     private static long _refreshVersion;
     private readonly MiniValidationOptions? _options;
     private readonly ConcurrentDictionary<Type, bool> _suppressedChildren = new();
+    private readonly ConcurrentDictionary<Type, Type?> _declaredElementTypes = new();
     private readonly ConcurrentDictionary<Type, Dictionary<string, string>>? _jsonErrorNames;
     private CacheState _state = new(0);
 
@@ -39,6 +40,8 @@ internal class TypeDetailsCache
     }
 
     public bool HasCustomChildSuppression => _options?.SuppressChildValidationTypes.Count > 0;
+
+    public bool EnablePolymorphicTraversal => _options?.EnablePolymorphicTraversal ?? true;
 
     public Dictionary<string, string>? GetErrorNames(Type type) =>
         _jsonErrorNames?.GetOrAdd(type, static (type, policy) => GetJsonErrorNames(type, policy), _options?.JsonPropertyNamingPolicy);
@@ -90,6 +93,12 @@ internal class TypeDetailsCache
 
     public TypeDetails Get(Type type)
     {
+        var state = GetState();
+        return Get(type, state);
+    }
+
+    private CacheState GetState()
+    {
         CacheState state;
         while (true)
         {
@@ -108,6 +117,11 @@ internal class TypeDetailsCache
             }
         }
 
+        return state;
+    }
+
+    private TypeDetails Get(Type type, CacheState state)
+    {
         if (!state.Details.TryGetValue(type, out var details))
         {
             Visit(type, new Dictionary<Type, (bool HasAttributes, bool HasAsyncAttributes)>(), state.Details);
@@ -115,6 +129,31 @@ internal class TypeDetailsCache
         }
 
         return details;
+    }
+
+    public bool HasDeclaredValidation(Type type)
+    {
+        var state = GetState();
+        return state.DeclaredValidation.GetOrAdd(type, static (candidate, context) =>
+            context.Cache.HasDeclaredValidation(candidate, new HashSet<Type>(), context.State), (Cache: this, State: state));
+    }
+
+    public Type? GetDeclaredElementType(Type type) => _declaredElementTypes.GetOrAdd(type, GetExternalEnumerableType);
+
+    // Search by reachability so a cycle with no validation does not keep a branch alive.
+    private bool HasDeclaredValidation(Type type, HashSet<Type> visited, CacheState state)
+    {
+        if (SuppressesChildValidation(type) || !visited.Add(type))
+        {
+            return false;
+        }
+
+        var details = Get(type, state);
+        return IsValidatableObject(type) || details.HasValidationAttributes
+            || details.Members.Any(static member => member.HasValidationAttributes)
+            || (GetDeclaredElementType(type) is { } elementType && HasDeclaredValidation(elementType, visited, state))
+            || details.Members.Any(member => !member.SkipRecursion && HasDeclaredValidation(member.Type, visited, state))
+            || details.ExternalCandidates.Any(member => HasDeclaredValidation(member.Type, visited, state));
     }
 
     // Returns whether validating an object of the specified type (or its descendants) requires async validation.
@@ -166,7 +205,13 @@ internal class TypeDetailsCache
         var hasMembersOfOwnType = false;
         var hasValidatableMembers = false;
 
-        foreach (var property in type.GetProperties(PublicInstanceMembers))
+        var properties = type.GetProperties(PublicInstanceMembers).AsEnumerable();
+        if (!EnablePolymorphicTraversal && type.IsInterface)
+        {
+            properties = properties.Concat(type.GetInterfaces().SelectMany(static i => i.GetProperties(PublicInstanceMembers)));
+        }
+
+        foreach (var property in properties)
         {
             if (!IsSupportedProperty(property))
             {
@@ -278,10 +323,10 @@ internal class TypeDetailsCache
                 && (HasCachedValidation(enumerableType)
                     || (memberType.IsArray && IsValidatableObject(enumerableType))
                     || (memberType.IsSealed && !memberTypeHasValidation && !IsValidatableObject(memberType)
-                        && !enumerableType.IsSealed));
+                        && EnablePolymorphicTraversal && !enumerableType.IsSealed));
             var recurse = validateEnumerableDirectly || memberTypeHasValidation
                 || IsValidatableObject(memberType)
-                || !memberType.IsSealed;
+                || (EnablePolymorphicTraversal && !memberType.IsSealed);
 
             if (recurse || hasValidationOnMember)
             {
@@ -295,7 +340,7 @@ internal class TypeDetailsCache
                     ? target => property.GetValue(target, BindingFlags.DoNotWrapExceptions, binder: null, index: null, culture: null)
                     : ((FieldInfo)member).GetValue;
                 var externalEnumerableType = memberType.IsArray ? GetExternalEnumerableType(memberType) : enumerableType;
-                (externalCandidates ??= new()).Add(new(member.Name, null, memberType, getter, validationAttributes, false, false, externalEnumerableType));
+                (externalCandidates ??= new()).Add(new(member.Name, null, memberType, getter, validationAttributes, false, false, externalEnumerableType, childRequiresAsync));
             }
 
             void AddMember(bool recurse, Type? enumerableType)
@@ -319,6 +364,7 @@ internal class TypeDetailsCache
 
         public long Version { get; }
         public ConcurrentDictionary<Type, TypeDetails> Details { get; } = new();
+        public ConcurrentDictionary<Type, bool> DeclaredValidation { get; } = new();
     }
 
     private static bool IsValidatableObject(Type type) =>
@@ -628,7 +674,7 @@ internal class TypeDetailsCache
     }
 }
 
-// ExternalCandidates are members pruned from built-in validation that service-provider validators may still need to visit.
+// ExternalCandidates also retain declared edges for reachability checks when polymorphic traversal is disabled.
 internal readonly record struct TypeDetails(MemberDetails[] Members, ValidationAttribute[] ValidationAttributes, bool HasAsyncValidationAttributes, bool RequiresAsync, MemberDetails[] ExternalCandidates)
 {
     public bool HasValidationAttributes => ValidationAttributes.Length > 0;

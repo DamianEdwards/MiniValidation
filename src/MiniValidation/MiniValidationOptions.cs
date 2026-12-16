@@ -12,6 +12,22 @@ public sealed class MiniValidationOptions
 {
     private readonly IReadOnlyList<Type> _suppressedChildTypes = Array.Empty<Type>();
     private readonly JsonSerializerOptions? _jsonSerializerOptions;
+    private readonly bool _enablePolymorphicTraversal = true;
+
+    /// <summary>
+    /// Gets or initializes whether nested branches are traversed solely because a runtime subtype
+    /// might require validation. Defaults to <see langword="true"/>. When disabled, declared types
+    /// determine whether to traverse a branch, but objects reached are still validated by runtime type.
+    /// </summary>
+    public bool EnablePolymorphicTraversal
+    {
+        get => _enablePolymorphicTraversal;
+        init
+        {
+            _enablePolymorphicTraversal = value;
+            Cache = CreateCache();
+        }
+    }
 
     /// <summary>
     /// Gets or initializes the serializer options used to name members in validation error keys.
@@ -61,7 +77,8 @@ public sealed class MiniValidationOptions
     internal JsonNamingPolicy? JsonPropertyNamingPolicy { get; private init; }
 
     private TypeDetailsCache CreateCache() =>
-        _suppressedChildTypes.Count == 0 && _jsonSerializerOptions is null ? TypeDetailsCache.Default : new(this);
+        _enablePolymorphicTraversal && _suppressedChildTypes.Count == 0 && _jsonSerializerOptions is null
+            ? TypeDetailsCache.Default : new(this);
 
     internal bool SuppressesChildValidation(Type type)
     {
