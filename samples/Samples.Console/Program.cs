@@ -1,4 +1,5 @@
 ﻿using System.ComponentModel.DataAnnotations;
+using System.Text.Json;
 using MiniValidation;
 
 var title = args.Length > 0 ? args[0] : "";
@@ -9,10 +10,15 @@ var widgets = new List<Widget>
     new WidgetWithCustomValidation { Name = title }
 };
 
+var options = new MiniValidationOptions
+{
+    JsonSerializerOptions = JsonSerializerOptions.Web
+};
+
 var allValid = true;
 foreach (var widget in widgets)
 {
-    if (!MiniValidator.TryValidate(widget, out var errors))
+    if (!MiniValidator.TryValidate(widget, out var errors, options))
     {
         allValid = false;
         Console.WriteLine($"{nameof(Widget)} has errors!");

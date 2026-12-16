@@ -1,15 +1,34 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
 
 namespace MiniValidation;
 
 /// <summary>
-/// Configures which nested values are skipped during recursive validation.
+/// Configures recursive validation and validation error keys.
 /// </summary>
 public sealed class MiniValidationOptions
 {
     private readonly IReadOnlyList<Type> _suppressedChildTypes = Array.Empty<Type>();
+    private readonly JsonSerializerOptions? _jsonSerializerOptions;
+
+    /// <summary>
+    /// Gets or initializes the serializer options used to name members in validation error keys.
+    /// When supplied, <see cref="System.Text.Json.Serialization.JsonPropertyNameAttribute"/> takes precedence over
+    /// <see cref="System.Text.Json.JsonSerializerOptions.PropertyNamingPolicy"/>, which is captured at initialization.
+    /// The default is <see langword="null"/>, which preserves CLR member names.
+    /// </summary>
+    public JsonSerializerOptions? JsonSerializerOptions
+    {
+        get => _jsonSerializerOptions;
+        init
+        {
+            _jsonSerializerOptions = value;
+            JsonPropertyNamingPolicy = value?.PropertyNamingPolicy;
+            Cache = CreateCache();
+        }
+    }
 
     /// <summary>
     /// Gets or initializes the types to skip when reached as children, including derived types and interface implementations.
@@ -34,11 +53,15 @@ public sealed class MiniValidationOptions
             }
 
             _suppressedChildTypes = Array.AsReadOnly(types);
-            Cache = types.Length == 0 ? TypeDetailsCache.Default : new TypeDetailsCache(this);
+            Cache = CreateCache();
         }
     }
 
     internal TypeDetailsCache Cache { get; private init; } = TypeDetailsCache.Default;
+    internal JsonNamingPolicy? JsonPropertyNamingPolicy { get; private init; }
+
+    private TypeDetailsCache CreateCache() =>
+        _suppressedChildTypes.Count == 0 && _jsonSerializerOptions is null ? TypeDetailsCache.Default : new(this);
 
     internal bool SuppressesChildValidation(Type type)
     {
