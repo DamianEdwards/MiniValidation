@@ -139,6 +139,22 @@ public class ErrorPaths
     }
 
     [Fact]
+    public async Task TryValidateAsync_Isolates_Paths_Between_Overlapping_Calls()
+    {
+        await Task.WhenAll(Enumerable.Range(1, 16).Select(async count =>
+        {
+            var target = new AsyncWrapper { Items = Enumerable.Range(0, count).Select(_ => new AsyncChild()).ToList() };
+
+            var (isValid, errors) = await MiniValidator.TryValidateAsync(target);
+
+            Assert.False(isValid);
+            Assert.Equal(count * 2, errors.Count);
+            Assert.Contains($"Items[{count - 1}].Name", errors.Keys);
+            Assert.DoesNotContain($"Items[{count}].Name", errors.Keys);
+        }));
+    }
+
+    [Fact]
     public void TryValidate_Reports_Cyclic_Graph_Errors_Once()
     {
         var parent = new Cyclic();

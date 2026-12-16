@@ -5,6 +5,8 @@ Supports .NET 10 and later.
 
 Upgrading from an earlier version? See the [v0.11 migration guide](docs/migrating-to-v0.11.md).
 
+For measured validation costs, profiling findings, and reproduction commands, see the [performance report](docs/performance.md).
+
 ## Installation
 [![Nuget](https://img.shields.io/nuget/v/MiniValidation)](https://www.nuget.org/packages/MiniValidation/)
 
