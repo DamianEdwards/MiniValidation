@@ -74,6 +74,13 @@ public static class MiniValidator
             throw new ArgumentNullException(nameof(targetType));
         }
 
+        if (typeof(IValidatableObject).IsAssignableFrom(targetType)
+            || typeof(IAsyncValidatableObject).IsAssignableFrom(targetType)
+            || (recurse && typeof(IEnumerable).IsAssignableFrom(targetType)))
+        {
+            return true;
+        }
+
         return RequiresValidation(cache.GetRoot(targetType), recurse, cache);
     }
 

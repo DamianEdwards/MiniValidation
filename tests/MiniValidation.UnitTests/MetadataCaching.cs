@@ -42,6 +42,43 @@ public class MetadataCaching
         Assert.True(MiniValidator.RequiresValidation(typeof(List<int>), recurse: true));
     }
 
+    [Theory]
+    [InlineData(typeof(MetadataValidatableObject), false)]
+    [InlineData(typeof(MetadataValidatableObject), true)]
+    [InlineData(typeof(MetadataAsyncRoot), false)]
+    [InlineData(typeof(MetadataAsyncRoot), true)]
+    [InlineData(typeof(MetadataEnumerable), true)]
+    public void RequiresValidation_Does_Not_Inspect_Metadata_For_Root_Short_Circuits(Type type, bool recurse)
+    {
+        var provider = new ThrowingTypeDescriptionProvider();
+        TypeDescriptor.AddProvider(provider, type);
+        try
+        {
+            Assert.True(MiniValidator.RequiresValidation(type, recurse));
+            Assert.True(MiniValidator.RequiresValidation(type, recurse, new MiniValidationOptions { EnablePolymorphicTraversal = false }));
+        }
+        finally
+        {
+            TypeDescriptor.RemoveProvider(provider, type);
+        }
+    }
+
+    [Fact]
+    public void RequiresValidation_Still_Inspects_Metadata_For_Shallow_Enumerable_Roots()
+    {
+        var type = typeof(MetadataEnumerable);
+        var provider = new ThrowingTypeDescriptionProvider();
+        TypeDescriptor.AddProvider(provider, type);
+        try
+        {
+            Assert.Throws<InvalidOperationException>(() => MiniValidator.RequiresValidation(type, recurse: false));
+        }
+        finally
+        {
+            TypeDescriptor.RemoveProvider(provider, type);
+        }
+    }
+
     [Fact]
     public void Root_Metadata_Respects_Child_Suppression_And_SkipRecursion()
     {
@@ -105,6 +142,10 @@ public class MetadataCaching
         public IEnumerable<ValidationResult> Validate(ValidationContext validationContext) => Array.Empty<ValidationResult>();
     }
 
+    public class MetadataEnumerable : List<int>
+    {
+    }
+
     public class MetadataAsyncRoot : IAsyncValidatableObject
     {
         public IEnumerable<ValidationResult> Validate(ValidationContext validationContext) => Array.Empty<ValidationResult>();
@@ -120,5 +161,11 @@ public class MetadataCaching
     private sealed class AlwaysInvalidAttribute : ValidationAttribute
     {
         public override bool IsValid(object? value) => false;
+    }
+
+    private sealed class ThrowingTypeDescriptionProvider : TypeDescriptionProvider
+    {
+        public override ICustomTypeDescriptor GetTypeDescriptor(Type objectType, object? instance) =>
+            throw new InvalidOperationException("Root metadata must not be inspected.");
     }
 }
