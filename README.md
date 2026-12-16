@@ -3,6 +3,8 @@ A minimalistic validation library built atop the existing features in .NET's `Sy
 
 Supports .NET 10 and later.
 
+See the [usage guide](docs/usage.md) for help choosing a validation API, reading error paths, and controlling recursion.
+
 Upgrading from an earlier version? See the [v0.11 migration guide](docs/migrating-to-v0.11.md).
 
 ## Installation
