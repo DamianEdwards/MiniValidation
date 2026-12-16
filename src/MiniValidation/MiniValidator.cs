@@ -597,7 +597,7 @@ public static class MiniValidator
                  || (serviceProvider is not null && currentDepth <= MaxDepth
                      && RequiresExternalValidation(memberValueType, serviceProvider, recurse: true, new HashSet<Type>(), validationState)))
             {
-                (membersToRecurse ??= new()).Add(new(member, memberValue));
+                (membersToRecurse ??= new(Math.Min(4, typeDetails.Members.Length + typeDetails.ExternalCandidates.Length))).Add(new(member, memberValue));
             }
         }
 
@@ -649,7 +649,7 @@ public static class MiniValidator
                     }
                     else
                     {
-                        (membersToRecurse ??= new()).Add(new(member, memberValue));
+                        (membersToRecurse ??= new(Math.Min(4, typeDetails.Members.Length + typeDetails.ExternalCandidates.Length))).Add(new(member, memberValue));
                     }
                 }
             }
