@@ -39,6 +39,20 @@ class Widget
 
 MiniValidation also applies the default `[Required]` validation to non-nullable reference properties and fields declared with C#'s `required` modifier. The modifier alone does not add validation to nullable members or value types, and an explicit `[Required]` (including derived attributes) takes precedence.
 
+### Use JSON property names in validation errors
+
+Error keys use CLR member names by default. To use JSON names, pass your `System.Text.Json.JsonSerializerOptions` explicitly:
+
+```csharp
+var options = new MiniValidationOptions
+{
+    JsonSerializerOptions = new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)
+};
+var isValid = MiniValidator.TryValidate(widget, out var errors, options); // "name" instead of "Name"
+```
+
+`[JsonPropertyName]` overrides `PropertyNamingPolicy`. Passing serializer options with no naming policy applies only explicit names. Nested keys use JSON names for each member (for example, `lineItems[0].productCode`). A validator-reported name is mapped only if it exactly matches a CLR member; custom paths and unknown names are left as reported. Validation messages, collection indices, and validation rules are unchanged. MiniValidation captures the naming policy when initializing its options and does not resolve serializer settings from services or use custom serialization contracts.
+
 ### Skip validation of nested types
 
 Use `MiniValidationOptions` to avoid traversing nested objects whose types you don't control:

@@ -7,17 +7,21 @@ using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 
 namespace MiniValidation;
 
 internal class TypeDetailsCache
 {
+    private const BindingFlags PublicInstanceMembers = BindingFlags.Instance | BindingFlags.Public | BindingFlags.FlattenHierarchy;
     private static readonly MemberDetails[] _emptyMemberDetails = Array.Empty<MemberDetails>();
     private static readonly TypeDetails _emptyDetails = new(_emptyMemberDetails, Array.Empty<ValidationAttribute>(), false, false, _emptyMemberDetails);
     private static long _refreshVersion;
     private readonly MiniValidationOptions? _options;
     private readonly ConcurrentDictionary<Type, bool> _suppressedChildren = new();
+    private readonly ConcurrentDictionary<Type, Dictionary<string, string>>? _jsonErrorNames;
     private CacheState _state = new(0);
 
     static TypeDetailsCache() =>
@@ -25,9 +29,49 @@ internal class TypeDetailsCache
 
     internal static TypeDetailsCache Default { get; } = new();
 
-    public TypeDetailsCache(MiniValidationOptions? options = null) => _options = options;
+    public TypeDetailsCache(MiniValidationOptions? options = null)
+    {
+        _options = options;
+        if (options?.JsonSerializerOptions is not null)
+        {
+            _jsonErrorNames = new();
+        }
+    }
 
-    public bool HasCustomRules => _options is not null;
+    public bool HasCustomChildSuppression => _options?.SuppressChildValidationTypes.Count > 0;
+
+    public Dictionary<string, string>? GetErrorNames(Type type) =>
+        _jsonErrorNames?.GetOrAdd(type, static (type, policy) => GetJsonErrorNames(type, policy), _options?.JsonPropertyNamingPolicy);
+
+    private static Dictionary<string, string> GetJsonErrorNames(Type type, JsonNamingPolicy? policy)
+    {
+        var names = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var property in type.GetProperties(PublicInstanceMembers))
+        {
+            if (IsSupportedProperty(property))
+            {
+                AddName(property);
+            }
+        }
+
+        foreach (var field in type.GetFields(PublicInstanceMembers))
+        {
+            if (IsSupportedMemberType(field.FieldType))
+            {
+                AddName(field);
+            }
+        }
+
+        return names;
+
+        void AddName(MemberInfo member)
+        {
+            var name = member.GetCustomAttribute<JsonPropertyNameAttribute>()?.Name
+                ?? (policy is null ? member.Name : policy.ConvertName(member.Name)
+                    ?? throw new InvalidOperationException($"The JSON naming policy returned null for member '{member.Name}'."));
+            names.TryAdd(member.Name, name);
+        }
+    }
 
     public bool SuppressesChildValidation(Type type) =>
         _suppressedChildren.GetOrAdd(type, static (type, options) =>
@@ -122,9 +166,9 @@ internal class TypeDetailsCache
         var hasMembersOfOwnType = false;
         var hasValidatableMembers = false;
 
-        foreach (var property in type.GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.FlattenHierarchy))
+        foreach (var property in type.GetProperties(PublicInstanceMembers))
         {
-            if (property.GetMethod is null || property.GetIndexParameters().Length > 0 || !IsSupportedMemberType(property.PropertyType))
+            if (!IsSupportedProperty(property))
             {
                 continue;
             }
@@ -138,7 +182,7 @@ internal class TypeDetailsCache
                 skipRecursionAttribute is not null);
         }
 
-        foreach (var field in type.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.FlattenHierarchy))
+        foreach (var field in type.GetFields(PublicInstanceMembers))
         {
             if (!IsSupportedMemberType(field.FieldType))
             {
@@ -265,6 +309,9 @@ internal class TypeDetailsCache
             }
         }
     }
+
+    private static bool IsSupportedProperty(PropertyInfo property) =>
+        property.GetMethod is not null && property.GetIndexParameters().Length == 0 && IsSupportedMemberType(property.PropertyType);
 
     private sealed class CacheState
     {

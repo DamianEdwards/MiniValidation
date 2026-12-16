@@ -1,3 +1,4 @@
+using System.Text.Json;
 #if NET11_0_OR_GREATER
 using Microsoft.Extensions.DependencyInjection;
 #endif
@@ -51,6 +52,8 @@ public class AsyncValidation
             : new { Child = child, Other = (TestAsyncValidatableChildType?)null };
 
         Assert.Throws<ArgumentException>("target", () => MiniValidator.TryValidate(model, out _));
+        var options = new MiniValidationOptions { JsonSerializerOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase } };
+        Assert.Throws<ArgumentException>("target", () => MiniValidator.TryValidate(model, out _, options));
     }
 
     private sealed class AsyncFormFile : TestAsyncValidatableChildType, Microsoft.AspNetCore.Http.IFormFile { }

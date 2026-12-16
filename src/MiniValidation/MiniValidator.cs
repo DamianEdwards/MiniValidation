@@ -128,11 +128,11 @@ public static class MiniValidator
     }
 
     /// <summary>
-    /// Validates an object using the supplied child suppression rules.
+    /// Validates an object using the supplied validation options.
     /// </summary>
     /// <param name="target">The object to validate.</param>
     /// <param name="errors">The validation errors.</param>
-    /// <param name="options">The child validation options.</param>
+    /// <param name="options">The validation options.</param>
     /// <param name="serviceProvider">The service provider for validation contexts and external validators.</param>
     /// <param name="recurse">Whether to validate descendants.</param>
     /// <param name="allowAsync">Whether to block on validators that require asynchronous execution.</param>
@@ -270,7 +270,7 @@ public static class MiniValidator
         // Defer declared descendant requirements until runtime suppression has had a chance to skip them.
         var validationState = new ValidationState(cache)
         {
-            DeclaredAsyncTarget = !allowAsync && recurse && !cache.HasCustomRules && typeDetails.RequiresAsync ? targetType : null
+            DeclaredAsyncTarget = !allowAsync && recurse && !cache.HasCustomChildSuppression && typeDetails.RequiresAsync ? targetType : null
         };
         var workingErrors = new Dictionary<string, List<string>>();
 
@@ -367,13 +367,13 @@ public static class MiniValidator
     }
 
     /// <summary>
-    /// Asynchronously validates an object using the supplied child suppression rules.
+    /// Asynchronously validates an object using the supplied validation options.
     /// </summary>
     /// <param name="target">The object to validate.</param>
     /// <param name="serviceProvider">The service provider for validation contexts and external validators.</param>
     /// <param name="recurse">Whether to validate descendants.</param>
     /// <param name="cancellationToken">A token to observe for cancellation requests.</param>
-    /// <param name="options">The child validation options.</param>
+    /// <param name="options">The validation options.</param>
     /// <returns>Whether the object is valid and any validation errors.</returns>
     public static ValueTask<(bool IsValid, IDictionary<string, string[]> Errors)> TryValidateAsync<TTarget>(TTarget target,
         IServiceProvider? serviceProvider, bool recurse, CancellationToken cancellationToken, MiniValidationOptions options)
@@ -477,6 +477,7 @@ public static class MiniValidator
 
         var cache = validationState.Cache;
         var typeDetails = cache.Get(targetType);
+        var errorNames = cache.GetErrorNames(targetType);
 
         var isValid = true;
         var membersToRecurse = recurse ? new Dictionary<MemberDetails, object>() : null;
@@ -503,7 +504,7 @@ public static class MiniValidator
 
                 if (!memberIsValid)
                 {
-                    ProcessValidationResults(member.Name, validationResults, workingErrors, prefix);
+                    ProcessValidationResults(GetErrorName(member.Name, errorNames), validationResults, workingErrors, prefix);
                     isValid = false;
                 }
             }
@@ -558,7 +559,7 @@ public static class MiniValidator
                     typeDetails.HasAsyncValidationAttributes, allowAsync, cancellationToken, validationState.DeclaredAsyncTarget).ConfigureAwait(false);
                 if (!isValid)
                 {
-                    ProcessValidationResults(validationResults, workingErrors, prefix);
+                    ProcessValidationResults(validationResults, workingErrors, prefix, errorNames);
                     validationResults.Clear();
                 }
             }
@@ -614,7 +615,7 @@ public static class MiniValidator
                     {
                         RuntimeHelpers.EnsureSufficientExecutionStack();
 
-                        var memberPrefix = $"{prefix}{memberDetails.Name}";
+                        var memberPrefix = $"{prefix}{GetErrorName(memberDetails.Name, errorNames)}";
                         ValueTask<bool> validateTask;
                         if (memberDetails.IsEnumerable && memberValue is IEnumerable memberValues)
                         {
@@ -661,7 +662,7 @@ public static class MiniValidator
             {
                 await foreach (var validatableResult in validatableResults.WithCancellation(cancellationToken).ConfigureAwait(false))
                 {
-                    AddValidationResult(validatableResult, workingErrors, prefix);
+                    AddValidationResult(validatableResult, workingErrors, prefix, errorNames);
                     isValid = false;
                 }
             }
@@ -675,7 +676,7 @@ public static class MiniValidator
             var validatableResults = validatable.Validate(validationContext);
             if (validatableResults is not null)
             {
-                isValid = ProcessValidationResults(validatableResults, workingErrors, prefix) && isValid;
+                isValid = ProcessValidationResults(validatableResults, workingErrors, prefix, errorNames) && isValid;
             }
         }
 
@@ -747,12 +748,13 @@ public static class MiniValidator
         cancellationToken.ThrowIfCancellationRequested();
         validationContext.MemberName = null;
         validationContext.DisplayName = validationContext.ObjectType.Name;
+        var errorNames = validationState.Cache.GetErrorNames(targetType);
 
         var externalResults = ValidateExternal(target, targetType, serviceProvider, validationContext, validationState);
-        var isValid = externalResults is null || ProcessValidationResults(externalResults, workingErrors, prefix);
+        var isValid = externalResults is null || ProcessValidationResults(externalResults, workingErrors, prefix, errorNames);
 
         var externalAsyncResults = await ValidateExternalAsync(target, targetType, serviceProvider, validationContext, validationState, allowAsync, cancellationToken).ConfigureAwait(false);
-        return (externalAsyncResults is null || ProcessValidationResults(externalAsyncResults, workingErrors, prefix)) && isValid;
+        return (externalAsyncResults is null || ProcessValidationResults(externalAsyncResults, workingErrors, prefix, errorNames)) && isValid;
     }
 
     private static IEnumerable<ValidationResult>? ValidateExternal(object target, Type targetType, IServiceProvider serviceProvider, ValidationContext validationContext, ValidationState validationState)
@@ -1078,25 +1080,30 @@ public static class MiniValidator
         return result;
     }
 
-    private static bool ProcessValidationResults(IEnumerable<ValidationResult> validationResults, Dictionary<string, List<string>> errors, string? prefix)
+    private static string GetErrorName(string memberName, Dictionary<string, string>? errorNames) =>
+        errorNames is not null && errorNames.TryGetValue(memberName, out var name) ? name : memberName;
+
+    private static bool ProcessValidationResults(IEnumerable<ValidationResult> validationResults, Dictionary<string, List<string>> errors, string? prefix,
+        Dictionary<string, string>? errorNames)
     {
         var isValid = true;
 
         foreach (var result in validationResults)
         {
             isValid = false;
-            AddValidationResult(result, errors, prefix);
+            AddValidationResult(result, errors, prefix, errorNames);
         }
 
         return isValid;
     }
 
-    private static void AddValidationResult(ValidationResult result, Dictionary<string, List<string>> errors, string? prefix)
+    private static void AddValidationResult(ValidationResult result, Dictionary<string, List<string>> errors, string? prefix,
+        Dictionary<string, string>? errorNames)
     {
         var hasMemberNames = false;
         foreach (var memberName in result.MemberNames)
         {
-            var key = $"{prefix}{memberName}";
+            var key = $"{prefix}{GetErrorName(memberName ?? "", errorNames)}";
             if (!errors.ContainsKey(key))
             {
                 errors.Add(key, new());
