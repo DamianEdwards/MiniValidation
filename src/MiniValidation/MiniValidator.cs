@@ -496,7 +496,6 @@ public static class MiniValidator
         bool allowAsync,
         ValidationState validationState,
         CancellationToken cancellationToken,
-        List<ValidationResult>? validationResults = null,
         ErrorPrefix prefix = default,
         int currentDepth = 0,
         bool enumerablePrefix = false,
@@ -558,13 +557,12 @@ public static class MiniValidator
                 validationContext ??= new ValidationContext(target, serviceProvider: serviceProvider, items: null);
                 validationContext.MemberName = member.Name;
                 validationContext.DisplayName = GetDisplayName(member);
-                validationResults ??= new();
-                var memberIsValid = await TryValidateAttributes(memberValue, validationContext, validationResults, member.ValidationAttributes,
+                var memberIsValid = await TryValidateAttributes(memberValue, validationContext, validationState, member.ValidationAttributes,
                     member.HasAsyncValidationAttributes, allowAsync, cancellationToken, validationState.DeclaredAsyncTarget).ConfigureAwait(false);
 
                 if (!memberIsValid)
                 {
-                    ProcessValidationResults(GetErrorName(member.Name, errorNames), validationResults, validationState, prefix);
+                    ProcessValidationResults(GetErrorName(member.Name, errorNames), validationState.AttributeResults, validationState, prefix);
                     isValid = false;
                 }
             }
@@ -614,13 +612,12 @@ public static class MiniValidator
                     validationContext = new ValidationContext(target, serviceProvider: serviceProvider, items: null);
                 }
 
-                validationResults ??= new();
-                isValid = await TryValidateAttributes(target, validationContext, validationResults, typeDetails.ValidationAttributes,
+                isValid = await TryValidateAttributes(target, validationContext, validationState, typeDetails.ValidationAttributes,
                     typeDetails.HasAsyncValidationAttributes, allowAsync, cancellationToken, validationState.DeclaredAsyncTarget).ConfigureAwait(false);
                 if (!isValid)
                 {
-                    ProcessValidationResults(validationResults, validationState, prefix, errorNames);
-                    validationResults.Clear();
+                    ProcessValidationResults(validationState.AttributeResults, validationState, prefix, errorNames);
+                    validationState.AttributeResults.Clear();
                 }
             }
 
@@ -671,7 +668,7 @@ public static class MiniValidator
             {
                 RuntimeHelpers.EnsureSufficientExecutionStack();
 
-                var validateTask = TryValidateEnumerable(targets, serviceProvider, recurse, allowAsync, validationState, cancellationToken, validationResults, enumerablePrefix ? prefix.WithoutTrailingDot() : prefix, currentDepth, itemsRequireAsync: itemsRequireAsync, declaredItemType: declaredItemType);
+                var validateTask = TryValidateEnumerable(targets, serviceProvider, recurse, allowAsync, validationState, cancellationToken, enumerablePrefix ? prefix.WithoutTrailingDot() : prefix, currentDepth, itemsRequireAsync: itemsRequireAsync, declaredItemType: declaredItemType);
 
                 try
                 {
@@ -704,7 +701,7 @@ public static class MiniValidator
                         if (!enablePolymorphicTraversal)
                         {
                             var isDeclaredEnumerable = cache.GetDeclaredElementType(memberDetails.Type) is not null;
-                            validateTask = TryValidateImpl(memberValue, serviceProvider, recurse, allowAsync, validationState, cancellationToken, validationResults,
+                            validateTask = TryValidateImpl(memberValue, serviceProvider, recurse, allowAsync, validationState, cancellationToken,
                                 memberPrefix.WithDot(), isDeclaredEnumerable ? currentDepth : currentDepth + 1,
                                 enumerablePrefix: isDeclaredEnumerable,
                                 itemsRequireAsync: memberDetails.ChildRequiresAsync, declaredType: memberDetails.Type);
@@ -713,12 +710,12 @@ public static class MiniValidator
                         {
                             // Collections with type attributes validate themselves, including registered validators, in TryValidateImpl.
                             validateTask = cache.Get(memberValue.GetType()).HasValidationAttributes
-                                ? TryValidateImpl(memberValue, serviceProvider, recurse, allowAsync, validationState, cancellationToken, validationResults, memberPrefix.WithDot(), currentDepth, enumerablePrefix: true, itemsRequireAsync: memberDetails.ChildRequiresAsync)
-                                : TryValidateEnumerable(memberValues, serviceProvider, recurse, allowAsync, validationState, cancellationToken, validationResults, memberPrefix, currentDepth, validateCollection: true, itemsRequireAsync: memberDetails.ChildRequiresAsync);
+                                ? TryValidateImpl(memberValue, serviceProvider, recurse, allowAsync, validationState, cancellationToken, memberPrefix.WithDot(), currentDepth, enumerablePrefix: true, itemsRequireAsync: memberDetails.ChildRequiresAsync)
+                                : TryValidateEnumerable(memberValues, serviceProvider, recurse, allowAsync, validationState, cancellationToken, memberPrefix, currentDepth, validateCollection: true, itemsRequireAsync: memberDetails.ChildRequiresAsync);
                         }
                         else
                         {
-                            validateTask = TryValidateImpl(memberValue, serviceProvider, recurse, allowAsync, validationState, cancellationToken, validationResults, memberPrefix.WithDot(), currentDepth + 1,
+                            validateTask = TryValidateImpl(memberValue, serviceProvider, recurse, allowAsync, validationState, cancellationToken, memberPrefix.WithDot(), currentDepth + 1,
                                 enumerablePrefix: memberValue is IEnumerable && cache.Get(memberValue.GetType()).HasValidationAttributes,
                                 itemsRequireAsync: memberDetails.ChildRequiresAsync);
                         }
@@ -803,14 +800,14 @@ public static class MiniValidator
             && RequiresExternalValidation(type, serviceProvider, recurse: true, new HashSet<Type>(), state));
 
     private static ValueTask<bool> TryValidateAttributes(
-        object? value, ValidationContext context, List<ValidationResult> results, ValidationAttribute[] attributes,
+        object? value, ValidationContext context, ValidationState validationState, ValidationAttribute[] attributes,
         bool hasAsyncAttributes, bool allowAsync, CancellationToken cancellationToken, Type? declaredAsyncTarget)
     {
 #if NET11_0_OR_GREATER
         if (hasAsyncAttributes)
         {
             ThrowIfAsyncNotAllowed(allowAsync, declaredAsyncTarget);
-            return new(Validator.TryValidateValueAsync(value, context, results, attributes, cancellationToken));
+            return new(Validator.TryValidateValueAsync(value, context, validationState.AttributeResults, attributes, cancellationToken));
         }
 #endif
         // Keep Validator's required-first short circuit without its intermediate error collection.
@@ -822,7 +819,7 @@ public static class MiniValidator
                 required = requiredAttribute;
                 if (required.GetValidationResult(value, context) is { } requiredResult)
                 {
-                    results.Add(requiredResult);
+                    validationState.AttributeResults.Add(requiredResult);
                     return ValueTask.FromResult(false);
                 }
                 break;
@@ -834,7 +831,7 @@ public static class MiniValidator
         {
             if (attribute != required && attribute.GetValidationResult(value, context) is { } result)
             {
-                results.Add(result);
+                validationState.AttributeResults.Add(result);
                 isValid = false;
             }
         }
@@ -1067,6 +1064,7 @@ public static class MiniValidator
     {
         // A null value records a known registration whose prefetched instances have been consumed.
         private Dictionary<Type, List<object>?>? _validatorRegistrations;
+        private List<ValidationResult>? _attributeResults;
 
         public ValidationState(TypeDetailsCache cache) => Cache = cache;
 
@@ -1081,6 +1079,8 @@ public static class MiniValidator
         public Dictionary<string, List<string>>? Errors { get; private set; }
 
         public Dictionary<string, List<string>> GetOrCreateErrors() => Errors ??= new();
+
+        public List<ValidationResult> AttributeResults => _attributeResults ??= new();
 
         public bool ProbeValidators(IServiceProvider serviceProvider, Type serviceType)
         {
@@ -1147,7 +1147,6 @@ public static class MiniValidator
         bool allowAsync,
         ValidationState validationState,
         CancellationToken cancellationToken,
-        List<ValidationResult>? validationResults,
         ErrorPrefix prefix = default,
         int currentDepth = 0,
         bool validateCollection = false,
@@ -1185,7 +1184,7 @@ public static class MiniValidator
 
             prefix = prefix.Materialize();
             var itemPrefix = prefix.AppendIndex(index).WithDot();
-            var validateTask = TryValidateImpl(item, serviceProvider, recurse, allowAsync, validationState, cancellationToken, validationResults,
+            var validateTask = TryValidateImpl(item, serviceProvider, recurse, allowAsync, validationState, cancellationToken,
                 itemPrefix, currentDepth + 1,
                 enumerablePrefix: itemsAreDeclaredEnumerable,
                 declaredType: declaredItemType);
