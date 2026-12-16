@@ -799,7 +799,32 @@ public static class MiniValidator
             return new(Validator.TryValidateValueAsync(value, context, results, attributes, cancellationToken));
         }
 #endif
-        return ValueTask.FromResult(Validator.TryValidateValue(value!, context, results, attributes));
+        // Keep Validator's required-first short circuit without its intermediate error collection.
+        RequiredAttribute? required = null;
+        foreach (var attribute in attributes)
+        {
+            if (attribute is RequiredAttribute requiredAttribute)
+            {
+                required = requiredAttribute;
+                if (required.GetValidationResult(value, context) is { } requiredResult)
+                {
+                    results.Add(requiredResult);
+                    return ValueTask.FromResult(false);
+                }
+                break;
+            }
+        }
+
+        var isValid = true;
+        foreach (var attribute in attributes)
+        {
+            if (attribute != required && attribute.GetValidationResult(value, context) is { } result)
+            {
+                results.Add(result);
+                isValid = false;
+            }
+        }
+        return ValueTask.FromResult(isValid);
     }
 
     private static void ThrowIfAsyncNotAllowed(bool taskCompleted, bool allowAsync)
