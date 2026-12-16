@@ -69,6 +69,17 @@ Options are reusable. A configured type also matches derived types and interface
 
 The built-in rules already skip common framework graphs, including delegates, reflection metadata, and known JSON/dynamic types. `Uri`, `CancellationToken`, `Stream`, and ASP.NET Core form-file and form-collection types are skipped when nested, without taking dependencies on those packages.
 
+### Skip branches that only a subtype could make validatable
+
+By default MiniValidation can traverse a nested member or collection to discover validation rules on runtime subtypes. If your models don't rely on this discovery, opt out:
+
+```csharp
+var options = new MiniValidationOptions { EnablePolymorphicTraversal = false };
+var isValid = MiniValidator.TryValidate(widget, out var errors, options);
+```
+
+MiniValidation then uses declared member and collection element types to decide what to traverse. For example, it won't read an unannotated `object` property just to check whether its value has validation rules. Attributes on the property itself still run, and objects reached through a declared type with validation rules still use their runtime type for validation. The root uses its runtime type as before, and a collection passed directly as the root is still enumerated.
+
 ### Validate with type-level attributes
 
 Apply a `ValidationAttribute` to a type to validate the object as a whole. On a type with these attributes, MiniValidation validates the object's properties and fields first, then its type-level attributes, then its `IValidatableObject` or `IAsyncValidatableObject` callback and any [registered external validators](#use-external-validators). If one stage fails, later stages are skipped for that object. With recursion enabled, descendants are still validated independently. Without recursion, type-level attributes still run on the root object.
